@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Persistent Inspect Editor</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="head">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 20h9"/>
+            <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Persistent Editor</h1>
+          <div class="sub">Inspect &amp; save permanently</div>
+        </div>
+      </div>
+      <div class="head-actions">
+        <button class="icon-btn" id="themeBtn" title="Switch theme" aria-label="Switch theme">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+        </button>
+        <button class="icon-btn" id="settingsBtn" title="Dashboard &amp; Settings" aria-label="Dashboard and Settings">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <section class="site-card" id="siteCard">
+      <div class="site-row">
+        <div class="site-info">
+          <div class="site-host" id="siteHost">Loading…</div>
+          <div class="site-meta" id="siteMeta">Checking active tab</div>
+        </div>
+        <label class="switch" title="Enable/disable visual editing mode">
+          <input type="checkbox" id="editToggle">
+          <span></span>
+        </label>
+      </div>
+      <div class="stats" id="statsRow">
+        <div class="stat">
+          <div class="stat-val" id="modCount">0</div>
+          <div class="stat-lbl">Element edits</div>
+        </div>
+        <div class="stat">
+          <div class="stat-val" id="cssCount">0</div>
+          <div class="stat-lbl">CSS rules</div>
+        </div>
+        <div class="stat">
+          <div class="stat-val" id="statusVal">Active</div>
+          <div class="stat-lbl">Site status</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="notice hidden" id="restrictedNotice">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      <div id="restrictedMsg">Chrome restricts extensions from editing browser internal pages and the Chrome Web Store.</div>
+    </div>
+
+    <div class="actions" id="mainActions">
+      <button class="btn primary" id="visualBtn">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/><path d="M13 13l6 6"/></svg>
+        <span id="visualBtnText">Enter Visual Editing Mode</span>
+      </button>
+
+      <div class="btn-grid">
+        <button class="btn" id="advancedBtn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+          Advanced Editor
+        </button>
+        <button class="btn" id="cssBtn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="1"/><circle cx="17.5" cy="10.5" r="1"/><circle cx="8.5" cy="7.5" r="1"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.44-.18-.84-.44-1.13-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.55-2.5 5.55-5.55C21.97 6.01 17.46 2 12 2z"/></svg>
+          Custom CSS
+        </button>
+      </div>
+
+      <div class="row-toggle">
+        <div>
+          <div class="row-title">Apply saved changes</div>
+          <div class="row-sub">Temporarily pause without deleting</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="siteEnabledToggle" checked>
+          <span></span>
+        </label>
+      </div>
+
+      <div class="btn-grid">
+        <button class="btn" id="previewBtn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          <span id="previewBtnText">Preview Original</span>
+        </button>
+        <button class="btn danger" id="resetBtn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+          Reset Website
+        </button>
+      </div>
+    </div>
+
+    <div class="confirm-box hidden" id="confirmBox">
+      <div class="confirm-text" id="confirmText">Reset all saved changes for this website?</div>
+      <div class="confirm-actions">
+        <button class="btn sm" id="cancelResetBtn">Cancel</button>
+        <button class="btn sm danger-fill" id="confirmResetBtn">Reset Website</button>
+      </div>
+    </div>
+
+    <footer class="foot">
+      <button class="link-btn" id="dashboardBtn">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+        Manage All Websites
+      </button>
+      <span class="kbd" title="Toggle visual editor shortcut">Alt+Shift+E</span>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

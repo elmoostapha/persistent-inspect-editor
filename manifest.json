@@ -1,0 +1,58 @@
+{
+  "manifest_version": 3,
+  "name": "Persistent Inspect Editor",
+  "short_name": "PersistEdit",
+  "version": "1.0.0",
+  "description": "Visually edit any website like Inspect Element — and keep your changes after refresh, restart and revisit.",
+  "minimum_chrome_version": "111",
+  "icons": {
+    "16": "assets/icons/icon16.png",
+    "32": "assets/icons/icon32.png",
+    "48": "assets/icons/icon48.png",
+    "128": "assets/icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Persistent Inspect Editor",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "assets/icons/icon16.png",
+      "32": "assets/icons/icon32.png",
+      "48": "assets/icons/icon48.png"
+    }
+  },
+  "options_page": "dashboard/dashboard.html",
+  "background": {
+    "service_worker": "background/service-worker.js"
+  },
+  "permissions": ["storage", "unlimitedStorage", "tabs", "scripting", "contextMenus"],
+  "host_permissions": ["<all_urls>"],
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*", "file:///*"],
+      "js": [
+        "content/util.js",
+        "content/selector.js",
+        "content/persistence.js",
+        "content/applier.js",
+        "content/history.js",
+        "content/mutation-observer.js",
+        "content/editor-ui.js",
+        "content/editor.js",
+        "content/content.js"
+      ],
+      "css": ["content/styles.css"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ],
+  "commands": {
+    "toggle-editor": {
+      "suggested_key": { "default": "Alt+Shift+E", "mac": "Alt+Shift+E" },
+      "description": "Toggle visual editing mode"
+    },
+    "toggle-preview": {
+      "suggested_key": { "default": "Alt+Shift+P", "mac": "Alt+Shift+P" },
+      "description": "Temporarily preview the original page (without your changes)"
+    }
+  }
+}

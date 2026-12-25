@@ -1,0 +1,1771 @@
+/* Persistent Inspect Editor — in-page visual editor (toolbar, overlays, inspector panel).
+ * UI lives in a closed Shadow DOM so site CSS/JS can't style or reach it.
+ */
+(function () {
+  'use strict';
+  const PE = window.__PE;
+  if (PE.editor) return;
+  const { h, icon, CSS } = PE.ui;
+  const U = PE.util, store = PE.store, S = PE.selector, A = PE.applier, H = PE.history;
+
+  const VOID = new Set(['IMG', 'INPUT', 'BR', 'HR', 'META', 'LINK', 'AREA', 'BASE', 'COL', 'EMBED', 'SOURCE', 'TRACK', 'WBR', 'VIDEO', 'AUDIO', 'CANVAS', 'IFRAME', 'SELECT', 'TEXTAREA', 'SVG', 'svg', 'PATH', 'path']);
+  const SECTION_NAMES = [['text', 'Text'], ['appearance', 'Appearance'], ['layout', 'Layout'], ['typography', 'Typography'], ['background', 'Background'], ['borders', 'Borders'], ['effects', 'Effects'], ['advanced', 'Advanced']];
+
+  const state = {
+    active: false, selecting: true, selected: null, hovered: null, panelOpen: false, autoOpened: false,
+    tab: 'design', section: 'text', scope: null, moving: false, drag: null, inline: null, dock: 'right',
+    tbDrag: null, fromPanel: false, changesFilter: 'page', changesQuery: '', lastContext: null, previewPill: null
+  };
+  let host = null, shadow = null, root = null, raf = 0;
+  const els = {};
+  let readyResolve; const ready = new Promise((r) => { readyResolve = r; });
+
+  // ======================================================================
+  // Mount / unmount
+  // ======================================================================
+  function mount() {
+    if (host && host.isConnected) return;
+    if (!host) {
+      host = document.createElement('pe-editor-root');
+      host.setAttribute('style', 'all:initial !important;position:fixed !important;top:0 !important;left:0 !important;width:0 !important;height:0 !important;z-index:2147483647 !important;display:block !important;contain:none !important;');
+      shadow = host.attachShadow({ mode: 'closed' });
+      try {
+        const sheet = new CSSStyleSheet(); sheet.replaceSync(CSS); shadow.adoptedStyleSheets = [sheet];
+      } catch (e) { const st = document.createElement('style'); st.textContent = CSS; shadow.appendChild(st); }
+      root = h('div.pe');
+      shadow.appendChild(root);
+      els.ovM = h('div.ov-m'); els.ovP = h('div.ov-p');
+      els.ovHover = h('div.ov.hover'); els.ovSel = h('div.ov.sel');
+      els.tagHover = h('div.tag.hover'); els.tagSel = h('div.tag');
+      els.toasts = h('div.toasts'); els.modal = h('div');
+      els.probe = h('div', { style: { display: 'none' } });
+      els.file = h('input', { type: 'file', accept: 'image/*', style: { display: 'none' } });
+      root.append(els.ovM, els.ovP, els.ovHover, els.ovSel, els.tagHover, els.tagSel, els.probe, els.file);
+      buildToolbar();
+      buildPanel();
+      root.append(els.toasts, els.modal);
+      // Keep focus-related mouse events inside our UI from being treated as page clicks.
+      root.addEventListener('mousedown', (e) => { if (e.target.closest && e.target.closest('.inbar')) e.preventDefault(); });
+    }
+    applyTheme();
+    (document.documentElement || document.body).appendChild(host);
+  }
+
+  function applyTheme() {
+    if (!root) return;
+    const t = store.settings.theme;
+    const dark = t === 'dark' || (t !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    root.classList.toggle('light', !dark);
+  }
+
+  async function activate(opts) {
+    opts = opts || {};
+    await ready;
+    if (!state.active) {
+      state.active = true;
+      state.selecting = true;
+      mount();
+      placeToolbar();
+      updateToolbar();
+      loop();
+      toast('Editing mode on — click any element to select it. Press ? for shortcuts.', 'cursor');
+    }
+    if (opts.panel) openPanel(opts.tab || state.tab);
+    if (opts.select) select(opts.select);
+    notifyState();
+  }
+
+  function deactivate() {
+    if (!state.active) return;
+    finishInline(true);
+    stopMoving();
+    if (A.preview) setPreview(false);
+    state.active = false;
+    state.selected = null; state.hovered = null;
+    cancelAnimationFrame(raf);
+    if (host) host.remove();
+    notifyState();
+  }
+
+  function toggle(opts) { if (state.active && !(opts && opts.panel && !state.panelOpen)) deactivate(); else activate(opts); }
+
+  function notifyState() {
+    try { chrome.runtime.sendMessage({ type: 'editorState', active: state.active }, () => void chrome.runtime.lastError); } catch (e) { /* ignore */ }
+  }
+
+  // ======================================================================
+  // Toolbar
+  // ======================================================================
+  function tbBtn(name, ic, tip, fn, extra) {
+    const b = h('button.tb' + (extra ? '.' + extra : ''), { 'data-tip': tip, 'aria-label': tip, onclick: fn });
+    b.innerHTML = U.toTrusted(icon(ic, 17) + (store.settings.toolbarLabels ? '<span class="lbl">' + U.escapeHTML(tip.split(' (')[0]) + '</span>' : ''));
+    els['tb_' + name] = b;
+    return b;
+  }
+
+  function buildToolbar() {
+    const grip = h('div.grip', { title: 'Drag to move toolbar', html: icon('grip', 16) });
+    grip.addEventListener('pointerdown', startToolbarDrag);
+    const brand = h('div.brand', { html: icon('logo', 15) });
+    els.status = h('div.status', [h('span.dot'), h('span.st', { text: 'Saved' })]);
+    els.toolbar = h('div.toolbar', [
+      grip, brand,
+      tbBtn('select', 'cursor', 'Select element (S)', () => { state.selecting = !state.selecting; if (!state.selecting) hideHover(); stopMoving(); updateToolbar(); toast(state.selecting ? 'Select mode — click an element' : 'Interact mode — the page works normally; press S to select again', state.selecting ? 'cursor' : 'hand'); }),
+      tbBtn('text', 'type', 'Edit text (T / double-click)', () => startInline(state.selected)),
+      tbBtn('styles', 'palette', 'Edit styles', () => openPanel('design', 'appearance')),
+      tbBtn('html', 'code', 'Inspect HTML', () => openPanel('html')),
+      tbBtn('hide', 'eyeOff', 'Hide / show element (H)', () => toggleHide(state.selected)),
+      tbBtn('delete', 'trash', 'Delete element (Del)', () => deleteEl(state.selected), 'danger'),
+      tbBtn('dup', 'copy', 'Duplicate element (D)', () => duplicateEl(state.selected)),
+      tbBtn('move', 'move', 'Move: drag element / arrow keys (M)', () => toggleMoving()),
+      h('div.sep'),
+      tbBtn('undo', 'undo', 'Undo (Ctrl+Z)', () => doUndo()),
+      tbBtn('redo', 'redo', 'Redo (Ctrl+Shift+Z)', () => doRedo()),
+      h('div.sep'),
+      els.status,
+      tbBtn('preview', 'eye', 'Preview original page (V)', () => setPreview(!A.preview)),
+      tbBtn('panel', 'sidebar', 'Advanced inspector (P)', () => state.panelOpen ? closePanel() : openPanel(state.tab)),
+      tbBtn('exit', 'x', 'Exit editing mode (Esc)', () => deactivate(), 'danger')
+    ]);
+    root.appendChild(els.toolbar);
+    store.onStatus(renderStatus);
+  }
+
+  function renderStatus(st) {
+    if (!els.status) return;
+    els.status.className = 'status ' + (st.state || '');
+    const txt = els.status.querySelector('.st');
+    if (st.state === 'saving') txt.textContent = 'Saving…';
+    else if (st.state === 'error') { txt.textContent = 'Save failed'; toast(st.message, 'alert', 'err'); }
+    else txt.textContent = 'Saved';
+    els.status.title = st.state === 'error' ? st.message : ('All changes saved locally' + (st.message ? ' · ' + st.message : ''));
+  }
+
+  function placeToolbar() {
+    const tb = els.toolbar;
+    const pos = store.settings.toolbarPos;
+    requestAnimationFrame(() => {
+      const w = tb.offsetWidth || 600, hgt = tb.offsetHeight || 44;
+      let x = pos ? pos.x : (window.innerWidth - w) / 2, y = pos ? pos.y : 14;
+      x = Math.max(6, Math.min(window.innerWidth - w - 6, x));
+      y = Math.max(6, Math.min(window.innerHeight - hgt - 6, y));
+      tb.style.left = x + 'px'; tb.style.top = y + 'px';
+      tb.classList.toggle('flip', y > window.innerHeight - 120);
+    });
+  }
+
+  function startToolbarDrag(e) {
+    e.preventDefault();
+    const r = els.toolbar.getBoundingClientRect();
+    state.tbDrag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+    const move = (ev) => {
+      const x = Math.max(4, Math.min(window.innerWidth - r.width - 4, ev.clientX - state.tbDrag.dx));
+      const y = Math.max(4, Math.min(window.innerHeight - r.height - 4, ev.clientY - state.tbDrag.dy));
+      els.toolbar.style.left = x + 'px'; els.toolbar.style.top = y + 'px';
+      els.toolbar.classList.toggle('flip', y > window.innerHeight - 120);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move, true); window.removeEventListener('pointerup', up, true);
+      state.tbDrag = null;
+      const rr = els.toolbar.getBoundingClientRect();
+      store.saveSettings({ toolbarPos: { x: Math.round(rr.left), y: Math.round(rr.top) } }).catch(() => {});
+    };
+    window.addEventListener('pointermove', move, true); window.addEventListener('pointerup', up, true);
+  }
+
+  function updateToolbar() {
+    if (!els.toolbar) return;
+    const has = !!(state.selected && state.selected.isConnected) && !A.preview;
+    ['text', 'hide', 'delete', 'dup', 'move'].forEach((k) => { els['tb_' + k].disabled = !has; });
+    ['styles', 'html'].forEach((k) => { els['tb_' + k].disabled = A.preview; });
+    els.tb_select.classList.toggle('on', state.selecting && !A.preview);
+    els.tb_select.disabled = A.preview;
+    els.tb_move.classList.toggle('on', state.moving);
+    els.tb_preview.classList.toggle('on', A.preview);
+    els.tb_panel.classList.toggle('on', state.panelOpen);
+    els.tb_undo.disabled = !H.canUndo || A.preview; els.tb_redo.disabled = !H.canRedo || A.preview;
+    els.tb_undo.setAttribute('data-tip', H.canUndo ? 'Undo: ' + H.undoLabel + ' (Ctrl+Z)' : 'Undo (Ctrl+Z)');
+    els.tb_redo.setAttribute('data-tip', H.canRedo ? 'Redo: ' + H.redoLabel + ' (Ctrl+Shift+Z)' : 'Redo (Ctrl+Shift+Z)');
+    const hidden = has && isHiddenByMod(state.selected);
+    els.tb_hide.innerHTML = U.toTrusted(icon(hidden ? 'eye' : 'eyeOff', 17));
+    els.tb_hide.setAttribute('data-tip', hidden ? 'Show element (H)' : 'Hide element (H)');
+  }
+
+  // ======================================================================
+  // Overlays
+  // ======================================================================
+  function loop() {
+    cancelAnimationFrame(raf);
+    const tick = () => {
+      if (!state.active) return;
+      drawSelected();
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+  }
+
+  function setBox(div, r, show) {
+    if (!show) { div.style.display = 'none'; return; }
+    div.style.display = 'block';
+    div.style.left = r.left + 'px'; div.style.top = r.top + 'px';
+    div.style.width = Math.max(0, r.width) + 'px'; div.style.height = Math.max(0, r.height) + 'px';
+  }
+
+  function placeTag(tag, r, text, dim) {
+    tag.style.display = 'block';
+    tag.innerHTML = U.toTrusted(U.escapeHTML(text) + (dim ? '<span class="dim">' + U.escapeHTML(dim) + '</span>' : ''));
+    const th = 22;
+    let top = r.top - th - 4;
+    if (top < 4) top = r.bottom + 4;
+    if (top > window.innerHeight - th - 4) top = Math.max(4, r.top + 4);
+    tag.style.top = top + 'px';
+    tag.style.left = Math.max(4, Math.min(window.innerWidth - 200, r.left)) + 'px';
+  }
+
+  let lastSelKey = '';
+  function drawSelected() {
+    const el = state.selected;
+    if (!el || !el.isConnected) {
+      if (el && !el.isConnected) { state.selected = null; renderPanel(); updateToolbar(); }
+      setBox(els.ovSel, null, false); setBox(els.ovM, null, false); setBox(els.ovP, null, false); els.tagSel.style.display = 'none';
+      lastSelKey = '';
+      return;
+    }
+    const r = el.getBoundingClientRect();
+    const key = [r.left, r.top, r.width, r.height, state.moving].join(',');
+    if (key === lastSelKey) return;
+    lastSelKey = key;
+    const visible = r.width > 0 || r.height > 0;
+    setBox(els.ovSel, r, visible);
+    els.ovSel.classList.toggle('moving', state.moving);
+    if (visible) {
+      const cs = getComputedStyle(el);
+      const m = ['top', 'right', 'bottom', 'left'].map((s) => parseFloat(cs['margin-' + s]) || 0);
+      const p = ['top', 'right', 'bottom', 'left'].map((s) => parseFloat(cs['padding-' + s]) || 0);
+      const b = ['top', 'right', 'bottom', 'left'].map((s) => parseFloat(cs['border-' + s + '-width']) || 0);
+      setBox(els.ovM, { left: r.left - m[3], top: r.top - m[0], width: r.width + m[1] + m[3], height: r.height + m[0] + m[2] }, m.some(Boolean));
+      setBox(els.ovP, { left: r.left + b[3], top: r.top + b[0], width: r.width - b[1] - b[3], height: r.height - b[0] - b[2] }, p.some(Boolean));
+      els.ovP.style.clipPath = 'none';
+      placeTag(els.tagSel, r, S.label(el), Math.round(r.width) + ' × ' + Math.round(r.height));
+    } else {
+      setBox(els.ovM, null, false); setBox(els.ovP, null, false);
+      placeTag(els.tagSel, { left: 12, top: 60, bottom: 60 }, S.label(el), 'hidden');
+    }
+  }
+
+  function drawHover(el) {
+    if (!el || el === state.selected) { hideHover(); return; }
+    const r = el.getBoundingClientRect();
+    setBox(els.ovHover, r, true);
+    placeTag(els.tagHover, r, S.label(el), Math.round(r.width) + ' × ' + Math.round(r.height));
+  }
+  function hideHover() { if (!els.ovHover) return; setBox(els.ovHover, null, false); els.tagHover.style.display = 'none'; state.hovered = null; }
+
+  // ======================================================================
+  // Global event interception
+  // ======================================================================
+  function realTarget(e) {
+    let t = e.composedPath ? e.composedPath()[0] : e.target;
+    if (t && t.nodeType !== 1) t = t.parentElement;
+    return t;
+  }
+  function fromUI(e) {
+    if (!host) return false;
+    if (e.target === host) return true;
+    const p = e.composedPath ? e.composedPath() : [];
+    return p.indexOf(host) !== -1;
+  }
+  /** Climbs out of page shadow roots: document-level selectors can't reach inside them. */
+  function pageElement(t) {
+    while (t && t.getRootNode && t.getRootNode() !== document) {
+      const r = t.getRootNode();
+      t = r && r.host ? r.host : null;
+    }
+    if (!t || t.nodeType !== 1) return null;
+    if (t === document.documentElement) return document.body;
+    return t;
+  }
+
+  function onPointerish(e) {
+    if (!state.active) return;
+    if (fromUI(e)) return;
+    const t = realTarget(e);
+    // Inline text editing: let the browser place the caret, but block navigation.
+    if (state.inline) {
+      if (state.inline.el.contains(t)) {
+        if (e.type === 'click' || e.type === 'auxclick') e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (e.type === 'mousedown' || e.type === 'pointerdown') finishInline(true);
+    }
+    if (!state.selecting || A.preview) return;
+    // Drag-to-move
+    if (state.moving && state.selected && e.type === 'pointerdown' && state.selected.contains(t) && e.button === 0) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      startElementDrag(e);
+      return;
+    }
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.type === 'click' && e.button === 0) {
+      const el = pageElement(t);
+      if (el) select(el);
+    } else if (e.type === 'dblclick') {
+      const el = pageElement(t);
+      if (el) { select(el); startInline(el); }
+    }
+  }
+
+  function onMouseMove(e) {
+    if (!state.active || state.tbDrag || state.drag) return;
+    if (fromUI(e) || !state.selecting || A.preview || state.inline) { hideHover(); return; }
+    const el = pageElement(realTarget(e));
+    if (el !== state.hovered) { state.hovered = el; drawHover(el); }
+  }
+
+  function onKey(e) {
+    if (!state.active) return;
+    if (fromUI(e)) {
+      // Keep site keyboard shortcuts from firing while typing in our UI.
+      e.stopImmediatePropagation();
+      if (e.type === 'keydown') routeUiKey(e);
+      return;
+    }
+    if (state.inline) {
+      e.stopImmediatePropagation();
+      if (e.type !== 'keydown') return;
+      if (e.key === 'Escape') { e.preventDefault(); finishInline(false); }
+      else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); finishInline(true); }
+      return;
+    }
+    if (e.type !== 'keydown') return;
+    const tgt = realTarget(e);
+    if (!state.selecting && isTyping(tgt)) return; // interact mode: let the page's inputs work
+    if (handleShortcut(e)) { e.preventDefault(); e.stopImmediatePropagation(); }
+  }
+
+  function isTyping(t) {
+    if (!t) return false;
+    return t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName);
+  }
+
+  function routeUiKey(e) {
+    // Our shadow root is closed, so composedPath() hides its internals from window listeners;
+    // the focused element inside it is the real key target.
+    const real = (shadow && shadow.activeElement) || root;
+    let n = real;
+    while (n && n !== root) {
+      if (n.__peKeydown && n.__peKeydown(e) === true) { e.preventDefault(); return; }
+      n = n.parentNode;
+    }
+    if (isTyping(real)) {
+      if (e.key === 'Escape') { real.blur(); e.preventDefault(); }
+      return;
+    }
+    if (handleShortcut(e)) e.preventDefault();
+  }
+
+  function handleShortcut(e) {
+    const k = e.key, mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey) {
+      const kl = k.toLowerCase();
+      if (kl === 'z' && !e.shiftKey) { doUndo(); return true; }
+      if (kl === 'y' || (kl === 'z' && e.shiftKey)) { doRedo(); return true; }
+      return false;
+    }
+    if (e.altKey) return false;
+    if (A.preview) { if (k === 'v' || k === 'Escape') { setPreview(false); return true; } return false; }
+    const sel = state.selected && state.selected.isConnected ? state.selected : null;
+    if (state.moving && sel && /^Arrow/.test(k)) {
+      const step = e.shiftKey ? 10 : 1;
+      nudge(sel, k === 'ArrowLeft' ? -step : k === 'ArrowRight' ? step : 0, k === 'ArrowUp' ? -step : k === 'ArrowDown' ? step : 0);
+      return true;
+    }
+    switch (k) {
+      case 'Escape':
+        if (state.modalOpen) return false;
+        if (state.moving) stopMoving();
+        else if (sel) select(null);
+        else deactivate();
+        return true;
+      case 'Delete': case 'Backspace': if (sel) { deleteEl(sel); return true; } return false;
+      case 'h': case 'H': if (sel) { toggleHide(sel); return true; } return false;
+      case 'd': case 'D': if (sel) { duplicateEl(sel); return true; } return false;
+      case 't': case 'T': case 'Enter': if (sel) { startInline(sel); return true; } return false;
+      case 's': case 'S': els.tb_select.click(); return true;
+      case 'p': case 'P': state.panelOpen ? closePanel() : openPanel(state.tab); return true;
+      case 'm': case 'M': if (sel) { toggleMoving(); return true; } return false;
+      case 'v': case 'V': setPreview(true); return true;
+      case '?': showShortcuts(); return true;
+      case 'ArrowUp': if (sel && sel.parentElement && sel.parentElement !== document.documentElement) { select(sel.parentElement); return true; } return false;
+      case 'ArrowDown': if (sel && sel.firstElementChild) { select(sel.firstElementChild); return true; } return false;
+      case 'ArrowLeft': if (sel && sel.previousElementSibling) { select(sel.previousElementSibling); return true; } return false;
+      case 'ArrowRight': if (sel && sel.nextElementSibling) { select(sel.nextElementSibling); return true; } return false;
+      default: return false;
+    }
+  }
+
+  function installGlobalListeners() {
+    const opts = { capture: true };
+    ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'auxclick', 'touchstart', 'touchend', 'submit'].forEach((t) => window.addEventListener(t, onPointerish, opts));
+    window.addEventListener('mousemove', onMouseMove, opts);
+    ['keydown', 'keyup', 'keypress'].forEach((t) => window.addEventListener(t, onKey, opts));
+    window.addEventListener('contextmenu', (e) => { state.lastContext = pageElement(realTarget(e)); }, opts);
+    window.addEventListener('resize', () => { if (state.active) placeToolbar(); });
+    try { window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme); } catch (e) { /* ignore */ }
+  }
+
+  // ======================================================================
+  // Selection
+  // ======================================================================
+  function select(el) {
+    if (el && U.isOwnNode(el)) return;
+    if (state.inline && state.inline.el !== el) finishInline(true);
+    if (state.moving && el !== state.selected) stopMoving();
+    state.selected = el || null;
+    lastSelKey = '';
+    hideHover();
+    state.scope = null;
+    if (el && !state.panelOpen && !state.autoOpened) { state.autoOpened = true; openPanel('design'); }
+    else renderPanel();
+    updateToolbar();
+  }
+
+  // ======================================================================
+  // Mod helpers
+  // ======================================================================
+  function modKey(t, type, sub) { return t.key + '|' + type + (sub ? '|' + sub : ''); }
+  function scopeNow(el) {
+    if (state.scope) return state.scope;
+    const existing = el ? A.modsForElement(el)[0] : null;
+    return existing ? existing.scope : (store.settings.defaultScope || 'site');
+  }
+  function findMod(el, type, sub) { return store.findByKey(modKey(S.describe(el), type, sub)); }
+
+  function buildChange(el, type, sub, data, label) {
+    const t = S.describe(el);
+    const key = modKey(t, type, sub);
+    const ex = store.findByKey(key);
+    const now = Date.now();
+    const after = ex
+      ? Object.assign(U.clone(ex), { data, label, updatedAt: now, enabled: true })
+      : { id: U.uid('m'), type, key, target: U.clone(t), scope: scopeNow(el), path: location.pathname, enabled: true, label, data, createdAt: now, updatedAt: now };
+    return { kind: 'mod', id: after.id, before: ex ? U.clone(ex) : null, after };
+  }
+
+  function commit(changes, label, opts) {
+    state.fromPanel = true;
+    try { return H.commit(changes, label, opts); } finally { state.fromPanel = false; updateToolbar(); }
+  }
+
+  function upsert(el, type, sub, data, label, opts) { return commit([buildChange(el, type, sub, data, label)], label, opts); }
+
+  function removeMods(mods, label) {
+    if (!mods.length) return;
+    commit(mods.map((m) => ({ kind: 'mod', id: m.id, before: U.clone(m), after: null })), label);
+  }
+
+  function setStyle(el, prop, value, coalesce) {
+    if (!el) return;
+    value = String(value == null ? '' : value).trim();
+    const t = S.describe(el);
+    const co = coalesce === false ? null : { coalesce: 'style|' + t.key + '|' + prop };
+    if (!value) {
+      const ex = findMod(el, 'style', prop);
+      if (ex) commit([{ kind: 'mod', id: ex.id, before: U.clone(ex), after: null }], 'Reset ' + prop, co);
+      return;
+    }
+    // Validate the value before saving (detached element: CSSOM parsing only)
+    const v = validator.style;
+    v.cssText = '';
+    v.setProperty(prop, value);
+    if (!v.getPropertyValue(prop) && CSS_SUPPORTS(prop, value) === false) { flashInvalid(prop); return; }
+    upsert(el, 'style', prop, { prop, value }, prop + ': ' + value, co);
+  }
+  const validator = document.createElement('div');
+  function CSS_SUPPORTS(p, v) { try { return window.CSS && CSS.supports ? CSS.supports(p, v) : null; } catch (e) { return null; } }
+  function flashInvalid(prop) { const f = root.querySelector('.field[data-prop="' + prop + '"] .inp'); if (f) { f.style.borderColor = 'var(--danger)'; setTimeout(() => { f.style.borderColor = ''; }, 900); } }
+
+  function setAttr(el, name, value) {
+    name = String(name || '').trim().toLowerCase();
+    if (!name) return;
+    if (value != null && !U.isSafeAttribute(name, value)) { toast('Blocked: "' + name + '" is not allowed (scripts, event handlers and javascript: URLs are never saved).', 'alert', 'err'); return; }
+    if (name.startsWith('on')) { toast('Event handler attributes are blocked for safety.', 'alert', 'err'); return; }
+    upsert(el, 'attr', name, { name, value }, value == null ? 'Remove ' + name : name + '="' + String(value).slice(0, 60) + '"', { coalesce: 'attr|' + S.describe(el).key + '|' + name });
+  }
+
+  function curStyle(el, prop) {
+    const m = findMod(el, 'style', prop);
+    if (m) return { value: m.data.value, mod: m };
+    return { value: getComputedStyle(el).getPropertyValue(prop).trim(), mod: null };
+  }
+
+  function isHiddenByMod(el) { return !!(findMod(el, 'hide') || findMod(el, 'delete')); }
+
+  // ======================================================================
+  // Element actions
+  // ======================================================================
+  function toggleHide(el) {
+    if (!el) return;
+    const hm = findMod(el, 'hide'), dm = findMod(el, 'delete');
+    if (hm || dm) { removeMods([hm, dm].filter(Boolean), 'Show ' + S.label(el)); toast('Element shown', 'eye', 'ok'); }
+    else { upsert(el, 'hide', '', {}, 'Hide ' + S.label(el)); toast('Element hidden — find it in the Changes tab to show it again', 'eyeOff', 'ok', { label: 'Undo', fn: doUndo }); }
+    renderPanel();
+  }
+
+  function deleteEl(el) {
+    if (!el) return;
+    if (el === document.body || el === document.documentElement) { toast('The page root cannot be deleted.', 'alert', 'err'); return; }
+    const cloneId = el.getAttribute('data-pe-clone');
+    if (cloneId) {
+      // Deleting an element we inserted removes the insertion (and edits inside it).
+      const ins = store.getMod(cloneId);
+      const inner = store.data.mods.filter((m) => m.id !== cloneId && m.target && (m.target.sel || '').indexOf('[data-pe-clone="' + cloneId + '"]') === 0);
+      if (ins) { select(null); removeMods([ins].concat(inner), 'Delete inserted element'); toast('Inserted element removed', 'trash', 'ok', { label: 'Undo', fn: doUndo }); return; }
+    }
+    upsert(el, 'delete', '', {}, 'Delete ' + S.label(el));
+    select(null);
+    toast('Element deleted', 'trash', 'ok', { label: 'Undo', fn: doUndo });
+  }
+
+  function cleanCloneHTML(el) {
+    const c = el.cloneNode(true);
+    const all = [c].concat(Array.from(c.querySelectorAll('*')));
+    all.forEach((n) => {
+      n.removeAttribute('id');
+      Array.from(n.attributes).forEach((a) => { if (a.name.startsWith('data-pe-') || a.name === 'contenteditable') n.removeAttribute(a.name); });
+    });
+    return U.sanitizeHTML(c.outerHTML);
+  }
+
+  function duplicateEl(el) {
+    if (!el) return;
+    if (el === document.body || el === document.documentElement) { toast('The page root cannot be duplicated.', 'alert', 'err'); return; }
+    const html = cleanCloneHTML(el);
+    if (html.length > 400000) { toast('Element is too large to duplicate (> 400 KB of HTML).', 'alert', 'err'); return; }
+    const t = S.describe(el), now = Date.now();
+    const m = { id: U.uid('m'), type: 'insert', key: U.uid('ins'), target: U.clone(t), scope: scopeNow(el), path: location.pathname, enabled: true, label: 'Duplicate ' + S.label(el), data: { html, position: 'afterend', kind: 'duplicate' }, createdAt: now, updatedAt: now };
+    commit([{ kind: 'mod', id: m.id, before: null, after: m }], m.label);
+    const node = A.nodeFor(m.id);
+    if (node) select(node);
+    toast('Element duplicated', 'copy', 'ok', { label: 'Undo', fn: doUndo });
+  }
+
+  function insertHTML(el, html, position, label) {
+    html = U.sanitizeHTML(html || '').trim();
+    if (!html) { toast('Nothing to insert — the HTML was empty after removing unsafe content.', 'alert', 'err'); return; }
+    const t = S.describe(el), now = Date.now();
+    const m = { id: U.uid('m'), type: 'insert', key: U.uid('ins'), target: U.clone(t), scope: scopeNow(el), path: location.pathname, enabled: true, label: label || 'Insert element', data: { html, position, kind: 'insert' }, createdAt: now, updatedAt: now };
+    commit([{ kind: 'mod', id: m.id, before: null, after: m }], m.label);
+    const node = A.nodeFor(m.id);
+    if (node) select(node); else toast(A.errorFor(m.id) || 'Could not insert element', 'alert', 'err');
+  }
+
+  function moveEl(el, dir) {
+    if (!el) return;
+    const sib = dir < 0 ? el.previousElementSibling : el.nextElementSibling;
+    if (!sib || U.isOwnNode(sib)) { toast(dir < 0 ? 'Already the first element in its container' : 'Already the last element in its container', 'alert'); return; }
+    const data = { anchor: U.clone(S.describe(sib)), position: dir < 0 ? 'beforebegin' : 'afterend' };
+    upsert(el, 'move', '', data, (dir < 0 ? 'Move up ' : 'Move down ') + S.label(el));
+    lastSelKey = '';
+  }
+
+  function resetElement(el) {
+    const mods = A.modsForElement(el);
+    if (!mods.length) { toast('This element has no saved changes.', 'check'); return; }
+    removeMods(mods, 'Reset ' + S.label(el));
+    toast('Removed ' + mods.length + ' change' + (mods.length > 1 ? 's' : '') + ' from this element', 'reset', 'ok', { label: 'Undo', fn: doUndo });
+    renderPanel();
+  }
+
+  // ---- Drag to move (CSS translate) ------------------------------------------
+  function toggleMoving() {
+    if (!state.selected) return;
+    state.moving = !state.moving; lastSelKey = '';
+    updateToolbar();
+    if (state.moving) toast('Move mode: drag the element, or use arrow keys (Shift = 10px). Esc to finish.', 'move');
+  }
+  function stopMoving() { if (state.moving) { state.moving = false; lastSelKey = ''; updateToolbar(); } }
+
+  function parseTranslate(v) {
+    if (!v || v === 'none') return [0, 0];
+    const p = v.split(/\s+/);
+    return [parseFloat(p[0]) || 0, parseFloat(p[1]) || 0];
+  }
+
+  function startElementDrag(e) {
+    const el = state.selected;
+    const ov = el.style.getPropertyValue('translate'), op = el.style.getPropertyPriority('translate');
+    const base = parseTranslate(curStyle(el, 'translate').value);
+    state.drag = { x: e.clientX, y: e.clientY, base, ov, op, cur: base };
+    const move = (ev) => {
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      const nx = Math.round(base[0] + ev.clientX - state.drag.x), ny = Math.round(base[1] + ev.clientY - state.drag.y);
+      state.drag.cur = [nx, ny];
+      PE.editingLock = el;
+      A.mutate(() => el.style.setProperty('translate', nx + 'px ' + ny + 'px', 'important'));
+    };
+    const up = (ev) => {
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      window.removeEventListener('pointermove', move, true); window.removeEventListener('pointerup', up, true);
+      const d = state.drag; state.drag = null; PE.editingLock = null;
+      // restore the pre-drag inline value, then commit so the applier records the true original
+      A.mutate(() => { if (d.ov) el.style.setProperty('translate', d.ov, d.op); else el.style.removeProperty('translate'); });
+      if (d.cur[0] !== d.base[0] || d.cur[1] !== d.base[1]) setStyle(el, 'translate', d.cur[0] + 'px ' + d.cur[1] + 'px', false);
+      else A.applyAll();
+      renderPanel();
+    };
+    window.addEventListener('pointermove', move, true); window.addEventListener('pointerup', up, true);
+  }
+
+  function nudge(el, dx, dy) {
+    const b = parseTranslate(curStyle(el, 'translate').value);
+    setStyle(el, 'translate', (b[0] + dx) + 'px ' + (b[1] + dy) + 'px');
+  }
+
+  // ---- Inline text editing -----------------------------------------------------
+  function startInline(el) {
+    if (!el) { toast('Select an element first.', 'cursor'); return; }
+    if (A.preview) return;
+    if (VOID.has(el.tagName)) { toast('This element has no editable text. Use the Text tab to change its source or attributes.', 'alert'); openPanel('design', 'text'); return; }
+    if (state.inline) finishInline(true);
+    stopMoving();
+    const origList = Array.from(el.childNodes);
+    const s = {
+      el, origList,
+      origVals: origList.map((n) => (n.nodeType === 3 ? n.nodeValue : null)),
+      clones: origList.map((n) => n.cloneNode(true)),
+      beforeHTML: el.innerHTML,
+      prevCE: el.getAttribute('contenteditable')
+    };
+    state.inline = s;
+    PE.editingLock = el;
+    A.mutate(() => { el.setAttribute('contenteditable', 'true'); el.setAttribute('data-pe-editing', ''); });
+    try {
+      el.focus({ preventScroll: true });
+      const r = document.createRange(); r.selectNodeContents(el); r.collapse(false);
+      const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    } catch (e) { /* ignore */ }
+    showInlineBar(el);
+    hideHover();
+  }
+
+  function showInlineBar(el) {
+    if (els.inbar) els.inbar.remove();
+    const cmd = (c) => () => { try { document.execCommand(c, false, null); } catch (e) { /* ignore */ } };
+    const b = (ic, tip, fn) => h('button.iconbtn', { title: tip, html: icon(ic, 15), onclick: fn });
+    els.inbar = h('div.inbar', [
+      b('bold', 'Bold', cmd('bold')), b('italic', 'Italic', cmd('italic')), b('underline', 'Underline', cmd('underline')),
+      b('link', 'Make link', () => {
+        const url = window.prompt('Link URL', 'https://');
+        if (url && U.isSafeUrl(url)) { try { document.execCommand('createLink', false, url); } catch (e) { /* ignore */ } }
+        else if (url) toast('That URL is not allowed.', 'alert', 'err');
+      }),
+      b('reset', 'Clear formatting', cmd('removeFormat')),
+      h('div.sep'),
+      h('button.btn.sm', { onclick: () => finishInline(false) }, 'Cancel'),
+      h('button.btn.sm.primary', { onclick: () => finishInline(true), html: icon('check', 14) + ' Save' })
+    ]);
+    root.appendChild(els.inbar);
+    const r = el.getBoundingClientRect();
+    const top = r.top > 56 ? r.top - 46 : Math.min(window.innerHeight - 50, r.bottom + 8);
+    els.inbar.style.top = top + 'px';
+    els.inbar.style.left = Math.max(8, Math.min(window.innerWidth - 330, r.left)) + 'px';
+  }
+
+  function finishInline(save) {
+    const s = state.inline;
+    if (!s) return;
+    state.inline = null;
+    if (els.inbar) { els.inbar.remove(); els.inbar = null; }
+    const el = s.el;
+    const afterHTML = el.innerHTML;
+    const hasEls = el.children.length > 0;
+    const data = hasEls ? { html: U.sanitizeHTML(afterHTML) } : { text: el.textContent };
+    A.mutate(() => {
+      if (s.prevCE == null) el.removeAttribute('contenteditable'); else el.setAttribute('contenteditable', s.prevCE);
+      el.removeAttribute('data-pe-editing');
+      // Restore the pre-edit DOM (keeping original nodes where possible), then commit the mod on top.
+      const cur = Array.from(el.childNodes);
+      if (cur.length === s.origList.length && cur.every((n, i) => n === s.origList[i])) {
+        s.origList.forEach((n, i) => { if (s.origVals[i] != null) n.nodeValue = s.origVals[i]; });
+      }
+      if (el.innerHTML !== s.beforeHTML) {
+        while (el.firstChild) el.removeChild(el.firstChild);
+        s.clones.forEach((n) => el.appendChild(n));
+      }
+    });
+    PE.editingLock = null;
+    try { el.blur(); } catch (e) { /* ignore */ }
+    if (save && afterHTML !== s.beforeHTML) {
+      upsert(el, 'content', '', data, 'Edit text of ' + S.label(el));
+      toast('Text saved', 'check', 'ok');
+    }
+    renderPanel();
+  }
+
+  // ---- Undo / redo / preview -------------------------------------------------
+  function doUndo() {
+    finishInline(true);
+    const e = H.undo();
+    if (e) toast('Undid: ' + e.label, 'undo'); else toast('Nothing to undo', 'undo');
+    afterHistory();
+  }
+  function doRedo() {
+    const e = H.redo();
+    if (e) toast('Redid: ' + e.label, 'redo'); else toast('Nothing to redo', 'redo');
+    afterHistory();
+  }
+  function afterHistory() {
+    if (state.selected && !state.selected.isConnected) state.selected = null;
+    lastSelKey = '';
+    renderPanel(); updateToolbar();
+  }
+
+  function setPreview(on) {
+    if (on) { finishInline(true); stopMoving(); hideHover(); }
+    A.setPreview(on);
+    if (state.previewPill) { state.previewPill.remove(); state.previewPill = null; }
+    if (on && root) {
+      state.previewPill = h('div.preview-pill', [h('span', { html: icon('eye', 15) }), 'Previewing the original page', h('button', { onclick: () => setPreview(false) }, 'Show my changes')]);
+      root.appendChild(state.previewPill);
+    }
+    updateToolbar(); renderPanel();
+  }
+
+  // ======================================================================
+  // Panel
+  // ======================================================================
+  function buildPanel() {
+    els.tabs = h('div.tabs');
+    els.pb = h('div.pb');
+    const dockBtn = h('button.iconbtn', { title: 'Dock left / right', html: icon('dock', 15), onclick: () => { state.dock = state.dock === 'right' ? 'left' : 'right'; els.panel.classList.toggle('left', state.dock === 'left'); } });
+    els.panel = h('aside.panel', { style: { display: 'none' } }, [
+      h('div.ph', [
+        h('div.title', [h('span.brand', { html: icon('logo', 13) }), 'Inspector']),
+        h('button.iconbtn', { title: 'Keyboard shortcuts (?)', html: icon('keyboard', 15), onclick: showShortcuts }),
+        h('button.iconbtn', { title: 'Open dashboard', html: icon('grid', 15), onclick: openDashboard }),
+        dockBtn,
+        h('button.iconbtn', { title: 'Close panel (P)', html: icon('x', 15), onclick: closePanel })
+      ]),
+      els.tabs, els.pb
+    ]);
+    root.appendChild(els.panel);
+  }
+
+  function openPanel(tab, section) {
+    if (!state.active) { activate({ panel: true, tab }); return; }
+    state.panelOpen = true;
+    if (tab) state.tab = tab;
+    if (section) state.section = section;
+    els.panel.style.display = 'flex';
+    renderPanel(); updateToolbar();
+  }
+  function closePanel() { state.panelOpen = false; if (els.panel) els.panel.style.display = 'none'; updateToolbar(); }
+
+  function renderTabs() {
+    const unresolved = A.unresolvedList().length;
+    const pageCount = store.activeMods().length + store.activeCss().length;
+    const tabs = [['design', 'Design'], ['html', 'HTML'], ['css', 'CSS', store.data.css.length], ['changes', 'Changes', pageCount, unresolved], ['history', 'History']];
+    els.tabs.textContent = '';
+    for (const t of tabs) {
+      const b = h('button.tab' + (state.tab === t[0] ? '.on' : ''), { onclick: () => { state.tab = t[0]; renderPanel(); } }, [t[1]]);
+      if (t[3]) b.appendChild(h('span.badge.err', { title: t[3] + ' change(s) could not find their element' }, String(t[3])));
+      else if (t[2]) b.appendChild(h('span.badge', String(t[2])));
+      els.tabs.appendChild(b);
+    }
+  }
+
+  let renderQueued = false;
+  function renderPanel() {
+    if (!state.panelOpen || !els.pb) return;
+    if (renderQueued) return;
+    renderQueued = true;
+    Promise.resolve().then(() => { renderQueued = false; doRender(); });
+  }
+
+  function doRender() {
+    if (!state.panelOpen) return;
+    const scroll = els.pb.scrollTop;
+    const prevTab = els.pb.dataset.tab;
+    renderTabs();
+    els.pb.textContent = '';
+    els.pb.dataset.tab = state.tab;
+    try {
+      if (A.preview) els.pb.appendChild(h('div.banner.info', [h('span', { html: icon('eye', 15) }), h('div', 'Preview mode shows the original page. Your changes are safe — exit preview to keep editing.')]));
+      if (store.data && !store.data.enabled) els.pb.appendChild(h('div.banner', [h('span', { html: icon('alert', 15) }), h('div', ['Modifications are disabled for this site. ', h('button.btn.sm', { onclick: () => setSiteEnabled(true) }, 'Enable')])]));
+      if (!store.settings.globalEnabled) els.pb.appendChild(h('div.banner', [h('span', { html: icon('alert', 15) }), h('div', 'Modifications are globally disabled in Settings.')]));
+      ({ design: renderDesign, html: renderHTML, css: renderCSS, changes: renderChanges, history: renderHistory })[state.tab]();
+    } catch (e) {
+      console.error('[Persistent Editor]', e);
+      els.pb.appendChild(h('div.banner.err', 'Something went wrong rendering this panel: ' + e.message));
+    }
+    if (prevTab === state.tab) els.pb.scrollTop = scroll;
+  }
+
+  function emptySelection() {
+    return h('div.empty', [
+      h('div.big', { html: icon('cursor', 26) }),
+      h('h4', 'Select an element'),
+      h('div', ['Hover the page and click any element to edit it. Double-click to edit text directly.']),
+      h('div', { style: { marginTop: '14px', display: 'flex', gap: '6px', justifyContent: 'center', flexWrap: 'wrap' } }, [
+        h('span.kbd', 'S'), ' select ', h('span.kbd', 'T'), ' text ', h('span.kbd', 'H'), ' hide ', h('span.kbd', '↑'), ' parent'
+      ])
+    ]);
+  }
+
+  function elementHeader(el) {
+    const mods = A.modsForElement(el);
+    const selector = S.bestSelector(el);
+    const scope = scopeNow(el);
+    const qb = (ic, tip, fn, cls) => h('button.iconbtn' + (cls ? '.' + cls : ''), { title: tip, html: icon(ic, 15), onclick: fn });
+    return h('div.elhead', [
+      h('div.row1', [
+        h('div.eltag', { title: S.label(el) }, S.label(el)),
+        mods.length ? h('span.badge', { style: { background: 'var(--accent-soft)', color: 'var(--accent)', borderRadius: '10px', padding: '1px 7px', fontSize: '11px', fontWeight: '600' } }, mods.length + ' change' + (mods.length > 1 ? 's' : '')) : null
+      ]),
+      h('div.elsel.mono', { title: 'Click to copy selector', onclick: () => copy(selector) }, selector),
+      h('div.qa', [
+        qb('parent', 'Select parent (↑)', () => el.parentElement && el.parentElement !== document.documentElement && select(el.parentElement)),
+        qb('type', 'Edit text inline (T)', () => startInline(el)),
+        qb(isHiddenByMod(el) ? 'eye' : 'eyeOff', isHiddenByMod(el) ? 'Show (H)' : 'Hide (H)', () => toggleHide(el)),
+        qb('copy', 'Duplicate (D)', () => duplicateEl(el)),
+        qb('up', 'Move up', () => moveEl(el, -1)),
+        qb('down', 'Move down', () => moveEl(el, 1)),
+        qb('locate', 'Scroll into view', () => el.scrollIntoView({ block: 'center', behavior: 'smooth' })),
+        qb('reset', 'Reset all changes on this element', () => resetElement(el)),
+        qb('trash', 'Delete (Del)', () => deleteEl(el), 'danger'),
+        h('div', { style: { flex: '1' } }),
+        h('div.seg', { title: 'Where new changes to this element apply' }, [
+          h('button' + (scope === 'site' ? '.on' : ''), { onclick: () => setScope(el, 'site') }, 'Site'),
+          h('button' + (scope === 'page' ? '.on' : ''), { onclick: () => setScope(el, 'page') }, 'Page')
+        ])
+      ])
+    ]);
+  }
+
+  function setScope(el, scope) {
+    state.scope = scope;
+    const mods = A.modsForElement(el).filter((m) => m.scope !== scope);
+    if (mods.length) {
+      commit(mods.map((m) => ({ kind: 'mod', id: m.id, before: U.clone(m), after: Object.assign(U.clone(m), { scope, path: location.pathname, updatedAt: Date.now() }) })), 'Change scope to ' + scope);
+    }
+    toast(scope === 'site' ? 'Changes to this element apply on every page of ' + location.host : 'Changes to this element apply only on ' + location.pathname, 'check');
+    renderPanel();
+  }
+
+  // ---- Field controls ------------------------------------------------------------
+  function toHex(color) {
+    if (!color) return '#000000';
+    if (/^#[0-9a-f]{6}$/i.test(color)) return color.toLowerCase();
+    els.probe.style.color = ''; els.probe.style.color = color;
+    els.probe.style.display = 'block';
+    const c = getComputedStyle(els.probe).color;
+    els.probe.style.display = 'none';
+    const m = c.match(/rgba?\(([\d.]+)[, ]+([\d.]+)[, ]+([\d.]+)/);
+    if (!m) return '#000000';
+    return '#' + [m[1], m[2], m[3]].map((x) => ('0' + Math.round(+x).toString(16)).slice(-2)).join('');
+  }
+
+  function fieldRow(el, prop, label, ctl) {
+    const { mod } = curStyle(el, prop);
+    return h('div.field' + (mod ? '.mod' : ''), { 'data-prop': prop }, [
+      h('label', { title: prop }, label),
+      h('div.ctl', ctl),
+      h('button.clr', { title: 'Reset to original', html: icon('reset', 13), onclick: () => { setStyle(el, prop, '', false); renderPanel(); } })
+    ]);
+  }
+
+  function markField(prop, on) {
+    const f = root.querySelector('.field[data-prop="' + prop + '"]');
+    if (f) f.classList.toggle('mod', on);
+  }
+
+  function liveSet(el, prop, v) { setStyle(el, prop, v); markField(prop, !!String(v).trim()); }
+
+  function stepValue(input, e, onChange) {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return false;
+    const m = String(input.value).match(/^(-?[\d.]+)([a-z%]*)$/i);
+    if (!m) return false;
+    const step = e.shiftKey ? 10 : (e.altKey ? 0.1 : 1);
+    const n = parseFloat(m[1]) + (e.key === 'ArrowUp' ? step : -step);
+    input.value = (Math.round(n * 100) / 100) + (m[2] || 'px');
+    onChange(input.value);
+    return true;
+  }
+
+  function textField(el, prop, label, opts) {
+    opts = opts || {};
+    const cur = curStyle(el, prop).value;
+    const commitV = U.debounce((v) => liveSet(el, prop, v), 220);
+    const inp = h('input.inp' + (opts.mono !== false ? '.mono' : ''), {
+      value: cur, placeholder: opts.placeholder || '', spellcheck: 'false',
+      list: opts.list || null,
+      oninput: (e) => commitV(e.target.value),
+      onchange: () => commitV.flush(),
+      keydown: (e) => { if (e.key === 'Enter') { commitV.flush(); return true; } return stepValue(inp, e, (v) => liveSet(el, prop, v)); }
+    });
+    return fieldRow(el, prop, label, [inp]);
+  }
+
+  function colorField(el, prop, label) {
+    const cur = curStyle(el, prop).value;
+    const swatchFill = h('i', { style: { background: cur } });
+    const txt = h('input.inp.mono', { value: cur, spellcheck: 'false' });
+    const commitV = U.debounce((v) => { liveSet(el, prop, v); swatchFill.style.background = v; }, 200);
+    const picker = h('input', { type: 'color', value: toHex(cur), oninput: (e) => { txt.value = e.target.value; swatchFill.style.background = e.target.value; liveSet(el, prop, e.target.value); } });
+    txt.addEventListener('input', () => commitV(txt.value));
+    txt.addEventListener('change', () => commitV.flush());
+    return fieldRow(el, prop, label, [h('label.swatch', [swatchFill, picker]), txt]);
+  }
+
+  function selectField(el, prop, label, options) {
+    const cur = curStyle(el, prop);
+    const opts = [['', cur.mod ? '— original —' : '(' + (cur.value || 'default') + ')']].concat(options.map((o) => Array.isArray(o) ? o : [o, o]));
+    const s = h('select.sel', { onchange: (e) => { liveSet(el, prop, e.target.value); } }, opts.map((o) => h('option', { value: o[0] }, o[1])));
+    s.value = cur.mod ? cur.mod.data.value : '';
+    if (cur.mod && s.value !== cur.mod.data.value) { s.appendChild(h('option', { value: cur.mod.data.value }, cur.mod.data.value)); s.value = cur.mod.data.value; }
+    return fieldRow(el, prop, label, [s]);
+  }
+
+  function rangeField(el, prop, label, min, max, step, unit) {
+    const cur = curStyle(el, prop).value;
+    const num = parseFloat(cur);
+    const val = isNaN(num) ? (prop === 'opacity' ? 1 : 0) : num;
+    const out = h('span.rangeval', String(val) + (unit || ''));
+    const r = h('input.range', { type: 'range', min, max, step, value: val, oninput: (e) => { out.textContent = e.target.value + (unit || ''); liveSet(el, prop, e.target.value + (unit || '')); } });
+    return fieldRow(el, prop, label, [r, out]);
+  }
+
+  function segField(el, prop, label, options) {
+    const cur = curStyle(el, prop);
+    const seg = h('div.seg');
+    options.forEach((o) => {
+      const v = Array.isArray(o) ? o[0] : o, l = Array.isArray(o) ? o[1] : o;
+      seg.appendChild(h('button' + (cur.value === v ? '.on' : ''), { onclick: () => { liveSet(el, prop, v); renderPanel(); } }, l));
+    });
+    return fieldRow(el, prop, label, [seg]);
+  }
+
+  function boxModel(el) {
+    const mk = (prop, cls) => {
+      const cur = curStyle(el, prop);
+      const inp = h('input.bm.' + cls + (cur.mod ? '.mod' : ''), {
+        value: cur.value.replace(/px$/, ''), title: prop, spellcheck: 'false',
+        onchange: (e) => { let v = e.target.value.trim(); if (/^-?[\d.]+$/.test(v)) v += 'px'; setStyle(el, prop, v, false); inp.classList.toggle('mod', !!v); },
+        keydown: (e) => {
+          if (e.key === 'Enter') { inp.dispatchEvent(new Event('change')); return true; }
+          if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+            const n = (parseFloat(inp.value) || 0) + (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 10 : 1);
+            inp.value = String(n); setStyle(el, prop, n + 'px'); inp.classList.add('mod'); return true;
+          }
+          return false;
+        }
+      });
+      return inp;
+    };
+    const r = el.getBoundingClientRect();
+    return h('div.box', [
+      h('span.lbl', 'margin'),
+      mk('margin-top', 't'), mk('margin-right', 'r'), mk('margin-bottom', 'b'), mk('margin-left', 'l'),
+      h('div.box.pad', [
+        h('span.lbl', 'padding'),
+        mk('padding-top', 't'), mk('padding-right', 'r'), mk('padding-bottom', 'b'), mk('padding-left', 'l'),
+        h('div.core.mono', Math.round(r.width) + ' × ' + Math.round(r.height))
+      ])
+    ]);
+  }
+
+  const FONTS = ['inherit', 'system-ui, sans-serif', 'Inter, sans-serif', 'Arial, sans-serif', 'Helvetica, Arial, sans-serif', 'Georgia, serif', '"Times New Roman", serif', 'Verdana, sans-serif',
+    'Tahoma, sans-serif', '"Trebuchet MS", sans-serif', '"Segoe UI", sans-serif', 'Roboto, sans-serif', '"Courier New", monospace', 'ui-monospace, monospace', 'cursive', 'fantasy'];
+  const SHADOWS = [['none', 'None'], ['0 1px 2px rgba(0,0,0,.08)', 'Subtle'], ['0 4px 12px rgba(0,0,0,.12)', 'Medium'], ['0 12px 32px rgba(0,0,0,.18)', 'Large'], ['0 24px 60px rgba(0,0,0,.28)', 'Huge'], ['inset 0 2px 6px rgba(0,0,0,.18)', 'Inset'], ['0 0 0 3px rgba(124,92,255,.5)', 'Glow ring']];
+  const GRADIENTS = ['linear-gradient(135deg,#7c5cff,#5b8cff)', 'linear-gradient(135deg,#ff6a88,#ff99ac)', 'linear-gradient(135deg,#43e97b,#38f9d7)', 'linear-gradient(135deg,#f6d365,#fda085)', 'linear-gradient(135deg,#232526,#414345)', 'linear-gradient(180deg,#ffffff,#eef1f7)'];
+
+  function sech(t) { return h('div.sech', t); }
+
+  function renderDesign() {
+    const el = state.selected;
+    if (!el || !el.isConnected) { els.pb.appendChild(emptySelection()); return; }
+    els.pb.appendChild(elementHeader(el));
+    const chips = h('div.chips', SECTION_NAMES.map((s) => h('button.chip' + (state.section === s[0] ? '.on' : ''), { onclick: () => { state.section = s[0]; renderPanel(); } }, s[1])));
+    els.pb.appendChild(chips);
+    const box = h('div.sec');
+    els.pb.appendChild(box);
+    const add = (n) => box.appendChild(n);
+    switch (state.section) {
+      case 'text': renderTextSection(el, add); break;
+      case 'appearance':
+        add(colorField(el, 'color', 'Text color'));
+        add(colorField(el, 'background-color', 'Background'));
+        add(rangeField(el, 'opacity', 'Opacity', 0, 1, 0.01));
+        add(selectField(el, 'display', 'Display', ['block', 'inline', 'inline-block', 'flex', 'inline-flex', 'grid', 'contents', 'none']));
+        add(selectField(el, 'visibility', 'Visibility', ['visible', 'hidden']));
+        add(selectField(el, 'overflow', 'Overflow', ['visible', 'hidden', 'auto', 'scroll', 'clip']));
+        add(selectField(el, 'cursor', 'Cursor', ['auto', 'default', 'pointer', 'text', 'move', 'grab', 'not-allowed', 'help']));
+        add(selectField(el, 'pointer-events', 'Pointer events', ['auto', 'none']));
+        break;
+      case 'layout':
+        add(sech('Box model'));
+        add(boxModel(el));
+        add(sech('Size'));
+        ['width', 'height', 'min-width', 'max-width', 'min-height', 'max-height'].forEach((p) => add(textField(el, p, p.replace('-', ' ').replace(/^./, (c) => c.toUpperCase()), { placeholder: 'auto' })));
+        add(selectField(el, 'box-sizing', 'Box sizing', ['content-box', 'border-box']));
+        add(sech('Position'));
+        add(selectField(el, 'position', 'Position', ['static', 'relative', 'absolute', 'fixed', 'sticky']));
+        ['top', 'right', 'bottom', 'left'].forEach((p) => add(textField(el, p, p[0].toUpperCase() + p.slice(1), { placeholder: 'auto' })));
+        add(textField(el, 'z-index', 'Z-index'));
+        add(textField(el, 'translate', 'Offset (x y)', { placeholder: '0px 0px' }));
+        add(h('div.btnrow', [
+          h('button.btn.sm', { onclick: () => moveEl(el, -1), html: icon('up', 14) + ' Move up' }),
+          h('button.btn.sm', { onclick: () => moveEl(el, 1), html: icon('down', 14) + ' Move down' }),
+          h('button.btn.sm' + (state.moving ? '.primary' : ''), { onclick: () => { toggleMoving(); renderPanel(); }, html: icon('move', 14) + (state.moving ? ' Dragging on' : ' Drag to move') })
+        ]));
+        add(sech('Flex & grid'));
+        add(selectField(el, 'flex-direction', 'Direction', ['row', 'row-reverse', 'column', 'column-reverse']));
+        add(selectField(el, 'justify-content', 'Justify', ['flex-start', 'center', 'flex-end', 'space-between', 'space-around', 'space-evenly']));
+        add(selectField(el, 'align-items', 'Align items', ['stretch', 'flex-start', 'center', 'flex-end', 'baseline']));
+        add(selectField(el, 'flex-wrap', 'Wrap', ['nowrap', 'wrap', 'wrap-reverse']));
+        add(textField(el, 'gap', 'Gap'));
+        add(textField(el, 'flex', 'Flex'));
+        add(textField(el, 'grid-template-columns', 'Grid columns', { placeholder: 'repeat(3, 1fr)' }));
+        add(selectField(el, 'float', 'Float', ['none', 'left', 'right']));
+        break;
+      case 'typography': {
+        const dl = h('datalist#pe-fonts', FONTS.map((f) => h('option', { value: f })));
+        add(dl);
+        add(textField(el, 'font-family', 'Font family', { list: 'pe-fonts', mono: false }));
+        add(textField(el, 'font-size', 'Font size'));
+        add(selectField(el, 'font-weight', 'Weight', [['100', '100 Thin'], ['200', '200 Extra light'], ['300', '300 Light'], ['400', '400 Regular'], ['500', '500 Medium'], ['600', '600 Semibold'], ['700', '700 Bold'], ['800', '800 Extra bold'], ['900', '900 Black']]));
+        add(selectField(el, 'font-style', 'Style', ['normal', 'italic', 'oblique']));
+        add(colorField(el, 'color', 'Color'));
+        add(textField(el, 'line-height', 'Line height'));
+        add(textField(el, 'letter-spacing', 'Letter spacing'));
+        add(segField(el, 'text-align', 'Align', [['left', 'Left'], ['center', 'Center'], ['right', 'Right'], ['justify', 'Justify']]));
+        add(selectField(el, 'text-transform', 'Transform', ['none', 'uppercase', 'lowercase', 'capitalize']));
+        add(selectField(el, 'text-decoration', 'Decoration', ['none', 'underline', 'line-through', 'overline']));
+        add(selectField(el, 'white-space', 'White space', ['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line']));
+        add(textField(el, 'text-shadow', 'Text shadow', { placeholder: '0 1px 2px rgba(0,0,0,.3)' }));
+        add(h('div.hint', 'Tip: web fonts only render if the site or your system already has them.'));
+        break;
+      }
+      case 'background':
+        add(colorField(el, 'background-color', 'Color'));
+        add(bgImageField(el));
+        add(h('div.chips', GRADIENTS.map((g) => h('button.chip', { title: g, style: { width: '38px', height: '24px', background: g, padding: '0' }, onclick: () => { setStyle(el, 'background-image', g, false); renderPanel(); } }))));
+        add(selectField(el, 'background-size', 'Size', ['auto', 'cover', 'contain', ['100% 100%', 'stretch']]));
+        add(selectField(el, 'background-position', 'Position', ['center', 'top', 'bottom', 'left', 'right', 'top left', 'top right', 'bottom left', 'bottom right']));
+        add(selectField(el, 'background-repeat', 'Repeat', ['no-repeat', 'repeat', 'repeat-x', 'repeat-y']));
+        add(selectField(el, 'background-attachment', 'Attachment', ['scroll', 'fixed', 'local']));
+        break;
+      case 'borders':
+        add(textField(el, 'border-width', 'Width'));
+        add(selectField(el, 'border-style', 'Style', ['none', 'solid', 'dashed', 'dotted', 'double', 'groove', 'ridge']));
+        add(colorField(el, 'border-color', 'Color'));
+        add(textField(el, 'border-radius', 'Radius'));
+        add(sech('Corners'));
+        ['border-top-left-radius', 'border-top-right-radius', 'border-bottom-right-radius', 'border-bottom-left-radius'].forEach((p) => add(textField(el, p, p.replace('border-', '').replace('-radius', '').replace(/-/g, ' '))));
+        add(sech('Outline'));
+        add(textField(el, 'outline', 'Outline', { placeholder: '2px solid #7c5cff' }));
+        add(textField(el, 'outline-offset', 'Outline offset'));
+        break;
+      case 'effects':
+        add(shadowField(el));
+        add(rangeField(el, 'opacity', 'Opacity', 0, 1, 0.01));
+        add(filterFields(el));
+        add(sech('Transform'));
+        add(textField(el, 'rotate', 'Rotate', { placeholder: '0deg' }));
+        add(textField(el, 'scale', 'Scale', { placeholder: '1' }));
+        add(textField(el, 'transform', 'Transform', { placeholder: 'skewX(5deg)' }));
+        add(sech('Other'));
+        add(textField(el, 'transition', 'Transition', { placeholder: 'all .2s ease' }));
+        add(selectField(el, 'mix-blend-mode', 'Blend mode', ['normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'difference', 'luminosity']));
+        add(textField(el, 'backdrop-filter', 'Backdrop filter', { placeholder: 'blur(8px)' }));
+        break;
+      case 'advanced': renderAdvanced(el, add); break;
+    }
+  }
+
+  function bgImageField(el) {
+    const cur = curStyle(el, 'background-image').value;
+    const m = cur.match(/^url\(["']?(.*?)["']?\)$/);
+    const inp = h('input.inp.mono', { value: m ? m[1] : cur, placeholder: 'https://… image URL or CSS gradient', spellcheck: 'false' });
+    const apply = () => {
+      let v = inp.value.trim();
+      if (v && !/^(url\(|linear-gradient|radial-gradient|conic-gradient|repeating-|none$)/.test(v)) {
+        if (!U.isSafeUrl(v)) { toast('That URL is not allowed.', 'alert', 'err'); return; }
+        v = 'url("' + v.replace(/"/g, '%22') + '")';
+      }
+      setStyle(el, 'background-image', v, false); markField('background-image', !!v);
+    };
+    inp.addEventListener('change', apply);
+    inp.__peKeydown = (e) => { if (e.key === 'Enter') { apply(); return true; } return false; };
+    const up = h('button.iconbtn', { title: 'Upload image', html: icon('upload', 15), onclick: () => pickImage((url) => { inp.value = url; apply(); }) });
+    return fieldRow(el, 'background-image', 'Image', [inp, up]);
+  }
+
+  function shadowField(el) {
+    const cur = curStyle(el, 'box-shadow');
+    const s = h('select.sel', { onchange: (e) => { if (e.target.value !== '__custom') { setStyle(el, 'box-shadow', e.target.value, false); renderPanel(); } } },
+      [h('option', { value: '' }, cur.mod ? '— original —' : '(original)')].concat(SHADOWS.map((x) => h('option', { value: x[0] }, x[1]))).concat([h('option', { value: '__custom' }, 'Custom…')]));
+    s.value = cur.mod ? (SHADOWS.some((x) => x[0] === cur.mod.data.value) ? cur.mod.data.value : '__custom') : '';
+    const row = fieldRow(el, 'box-shadow', 'Box shadow', [s]);
+    const wrap = h('div', [row]);
+    const txt = textField(el, 'box-shadow', 'Custom shadow', { placeholder: '0 4px 12px rgba(0,0,0,.2)' });
+    txt.removeAttribute('data-prop');
+    wrap.appendChild(txt);
+    return wrap;
+  }
+
+  function filterFields(el) {
+    const cur = curStyle(el, 'filter');
+    const parts = { blur: 0, brightness: 100, contrast: 100, grayscale: 0, saturate: 100, 'hue-rotate': 0 };
+    const units = { blur: 'px', brightness: '%', contrast: '%', grayscale: '%', saturate: '%', 'hue-rotate': 'deg' };
+    const ranges = { blur: [0, 20, 0.5], brightness: [0, 200, 1], contrast: [0, 200, 1], grayscale: [0, 100, 1], saturate: [0, 300, 1], 'hue-rotate': [0, 360, 1] };
+    if (cur.mod) String(cur.mod.data.value).replace(/([a-z-]+)\(([-\d.]+)/g, (_, f, n) => { if (f in parts) parts[f] = parseFloat(n); return ''; });
+    const build = () => Object.keys(parts).filter((k) => parts[k] !== ({ blur: 0, brightness: 100, contrast: 100, grayscale: 0, saturate: 100, 'hue-rotate': 0 })[k]).map((k) => k + '(' + parts[k] + units[k] + ')').join(' ');
+    const wrap = h('div', [h('div.sech', 'Filters')]);
+    Object.keys(parts).forEach((k) => {
+      const out = h('span.rangeval', parts[k] + units[k]);
+      const r = h('input.range', { type: 'range', min: ranges[k][0], max: ranges[k][1], step: ranges[k][2], value: parts[k], oninput: (e) => { parts[k] = parseFloat(e.target.value); out.textContent = parts[k] + units[k]; liveSet(el, 'filter', build()); } });
+      wrap.appendChild(h('div.field' + (cur.mod ? '.mod' : ''), { 'data-prop': k === 'blur' ? 'filter' : null }, [h('label', k.replace('-', ' ')), h('div.ctl', [r, out]), h('span')]));
+    });
+    wrap.appendChild(h('div.btnrow', [h('button.btn.sm', { onclick: () => { setStyle(el, 'filter', '', false); renderPanel(); }, html: icon('reset', 13) + ' Reset filters' })]));
+    return wrap;
+  }
+
+  function pickImage(cb) {
+    els.file.value = '';
+    els.file.onchange = () => {
+      const f = els.file.files && els.file.files[0];
+      if (!f) return;
+      if (f.size > 3 * 1024 * 1024) { toast('Image is larger than 3 MB. Use an image URL instead to keep storage small.', 'alert', 'err'); return; }
+      const rd = new FileReader();
+      rd.onload = () => { cb(String(rd.result)); if (f.size > 500 * 1024) toast('Large image stored locally (' + Math.round(f.size / 1024) + ' KB).', 'image'); };
+      rd.onerror = () => toast('Could not read that file.', 'alert', 'err');
+      rd.readAsDataURL(f);
+    };
+    els.file.click();
+  }
+
+  function renderTextSection(el, add) {
+    const contentMod = findMod(el, 'content');
+    // Text content
+    if (!VOID.has(el.tagName)) {
+      add(sech('Content'));
+      if (el.children.length === 0) {
+        const commitV = U.debounce((v) => { upsert(el, 'content', '', { text: v }, 'Edit text of ' + S.label(el), { coalesce: 'content|' + S.describe(el).key }); }, 300);
+        add(h('textarea.ta', { value: el.textContent, rows: 4, placeholder: '(empty)', oninput: (e) => commitV(e.target.value), onchange: () => commitV.flush() }));
+      } else {
+        add(h('div.hint', 'This element contains nested elements (' + el.children.length + '). Edit it inline on the page to keep its structure, or edit its HTML in the HTML tab.'));
+      }
+      add(h('div.btnrow', [
+        h('button.btn.sm.primary', { onclick: () => startInline(el), html: icon('type', 14) + ' Edit on page' }),
+        h('button.btn.sm', { onclick: () => openPanel('html'), html: icon('code', 14) + ' Edit HTML' }),
+        contentMod ? h('button.btn.sm.danger', { onclick: () => { removeMods([contentMod], 'Restore original text'); renderPanel(); }, html: icon('reset', 13) + ' Restore original' }) : null
+      ]));
+    }
+    // Images
+    if (el.tagName === 'IMG') {
+      const im = findMod(el, 'image');
+      add(sech('Image'));
+      add(h('img.imgprev', { src: el.currentSrc || el.src, alt: '' }));
+      const inp = h('input.inp.mono', { value: im ? im.data.src : (el.getAttribute('src') || ''), placeholder: 'https://example.com/image.png', spellcheck: 'false' });
+      const apply = (v) => {
+        v = String(v || '').trim();
+        if (!v) { if (im) removeMods([im], 'Restore image'); renderPanel(); return; }
+        if (!U.isSafeUrl(v)) { toast('That image URL is not allowed.', 'alert', 'err'); return; }
+        upsert(el, 'image', '', { src: v }, 'Replace image of ' + S.label(el));
+        renderPanel();
+      };
+      inp.__peKeydown = (e) => { if (e.key === 'Enter') { apply(inp.value); return true; } return false; };
+      add(h('div.field', [h('label', 'Image URL'), h('div.ctl', [inp]), h('span')]));
+      add(h('div.btnrow', [
+        h('button.btn.sm.primary', { onclick: () => apply(inp.value), html: icon('check', 14) + ' Apply URL' }),
+        h('button.btn.sm', { onclick: () => pickImage(apply), html: icon('upload', 14) + ' Upload…' }),
+        im ? h('button.btn.sm.danger', { onclick: () => { removeMods([im], 'Restore image'); renderPanel(); }, html: icon('reset', 13) + ' Original' }) : null
+      ]));
+      add(attrField(el, 'alt', 'Alt text'));
+      add(textField(el, 'object-fit', 'Object fit', { placeholder: 'cover' }));
+    }
+    // Links
+    const a = el.closest('a');
+    if (a) {
+      add(sech(a === el ? 'Link' : 'Parent link'));
+      add(attrField(a, 'href', 'Destination URL'));
+      const isBlank = a.getAttribute('target') === '_blank';
+      add(h('div.field', [h('label', 'Open in new tab'), h('div.ctl', [h('label.switch', [h('input', { type: 'checkbox', checked: isBlank, onchange: (e) => {
+        if (e.target.checked) { commit([buildChange(a, 'attr', 'target', { name: 'target', value: '_blank' }, 'Open link in new tab'), buildChange(a, 'attr', 'rel', { name: 'rel', value: 'noopener noreferrer' }, 'Set rel')], 'Open link in new tab'); }
+        else setAttr(a, 'target', null);
+      } }), h('span')])]), h('span')]));
+      add(attrField(a, 'title', 'Tooltip'));
+      if (a !== el) add(h('button.btn.sm', { onclick: () => select(a), html: icon('parent', 14) + ' Select the link element' }));
+    }
+    // Form fields
+    if (/^(INPUT|TEXTAREA)$/.test(el.tagName)) {
+      add(sech('Form field'));
+      add(attrField(el, 'placeholder', 'Placeholder'));
+      add(attrField(el, 'value', 'Value'));
+    }
+    if (el.tagName === 'BUTTON' || (el.tagName === 'INPUT' && /^(submit|button|reset)$/i.test(el.type))) {
+      add(attrField(el, 'title', 'Tooltip'));
+    }
+    add(sech('Accessibility'));
+    add(attrField(el, 'title', 'Title'));
+    add(attrField(el, 'aria-label', 'ARIA label'));
+  }
+
+  function attrField(el, name, label) {
+    const m = findMod(el, 'attr', name);
+    const commitV = U.debounce((v) => setAttr(el, name, v), 350);
+    const inp = h('input.inp' + (name === 'href' ? '.mono' : ''), { value: el.getAttribute(name) || '', placeholder: '(none)', spellcheck: 'false', oninput: (e) => commitV(e.target.value), onchange: () => commitV.flush() });
+    inp.__peKeydown = (e) => { if (e.key === 'Enter') { commitV.flush(); return true; } return false; };
+    return h('div.field' + (m ? '.mod' : ''), [h('label', { title: name }, label), h('div.ctl', [inp]),
+      h('button.clr', { title: 'Restore original', html: icon('reset', 13), onclick: () => { if (m) { removeMods([m], 'Restore ' + name); renderPanel(); } } })]);
+  }
+
+  function renderAdvanced(el, add) {
+    add(sech('Attributes'));
+    const attrs = Array.from(el.attributes).filter((a) => !a.name.startsWith('data-pe-') && a.name !== 'style' && !(state.inline && a.name === 'contenteditable'));
+    if (!attrs.length) add(h('div.hint', 'No attributes.'));
+    attrs.forEach((a) => {
+      const m = findMod(el, 'attr', a.name);
+      const inp = h('input.inp.mono', { value: a.value, spellcheck: 'false' });
+      const commitV = U.debounce((v) => setAttr(el, a.name, v), 400);
+      inp.addEventListener('input', () => commitV(inp.value));
+      inp.addEventListener('change', () => commitV.flush());
+      add(h('div.attr', [h('div.name', { title: a.name, style: m ? { color: 'var(--accent)' } : null }, a.name), inp,
+        h('button.iconbtn.danger', { title: 'Remove attribute', html: icon('trash', 14), onclick: () => { setAttr(el, a.name, null); renderPanel(); } })]));
+    });
+    const nName = h('input.inp.mono', { placeholder: 'name', spellcheck: 'false' });
+    const nVal = h('input.inp.mono', { placeholder: 'value', spellcheck: 'false' });
+    const addAttr = () => { if (!nName.value.trim()) return; setAttr(el, nName.value, nVal.value); renderPanel(); };
+    nVal.__peKeydown = (e) => { if (e.key === 'Enter') { addAttr(); return true; } return false; };
+    add(h('div.attr', [nName, nVal, h('button.iconbtn', { title: 'Add attribute', html: icon('plus', 15), onclick: addAttr })]));
+
+    add(sech('Any CSS property'));
+    const pName = h('input.inp.mono', { placeholder: 'property', spellcheck: 'false' });
+    const pVal = h('input.inp.mono', { placeholder: 'value', spellcheck: 'false' });
+    const addProp = () => { const p = pName.value.trim().toLowerCase(); if (!p) return; setStyle(el, p, pVal.value, false); renderPanel(); };
+    pVal.__peKeydown = (e) => { if (e.key === 'Enter') { addProp(); return true; } return false; };
+    add(h('div.attr', [pName, pVal, h('button.iconbtn', { title: 'Add property', html: icon('plus', 15), onclick: addProp })]));
+    const styleMods = A.modsForElement(el).filter((m) => m.type === 'style');
+    styleMods.forEach((m) => {
+      const inp = h('input.inp.mono', { value: m.data.value, spellcheck: 'false' });
+      inp.addEventListener('change', () => setStyle(el, m.data.prop, inp.value, false));
+      add(h('div.attr', [h('div.name', { style: { color: 'var(--accent)' } }, m.data.prop), inp, h('button.iconbtn.danger', { title: 'Remove', html: icon('trash', 14), onclick: () => { removeMods([m], 'Reset ' + m.data.prop); renderPanel(); } })]));
+    });
+
+    add(sech('Identification'));
+    const d = S.describe(el);
+    add(h('div.hint', 'How this element is found again after a reload (in priority order). Stable IDs and attributes are preferred; a fingerprint of tag, classes, text and position is the fallback.'));
+    add(h('div.src', [d.sel].concat(d.alts || []).join('\n')));
+    add(h('div.btnrow', [
+      h('button.btn.sm', { onclick: () => copy(S.bestSelector(el)), html: icon('copy', 14) + ' Copy selector' }),
+      h('button.btn.sm', { onclick: () => { state.tab = 'css'; newCssRule(S.bestSelector(el) + ' {\n  \n}'); }, html: icon('plus', 14) + ' New CSS rule for this' }),
+      h('button.btn.sm.danger', { onclick: () => resetElement(el), html: icon('reset', 13) + ' Reset element' })
+    ]));
+  }
+
+  // ---- HTML tab -------------------------------------------------------------------
+  function hl(html) {
+    return U.escapeHTML(html)
+      .replace(/(&lt;\/?)([a-z0-9-]+)/gi, '$1<span class="tg">$2</span>')
+      .replace(/([a-z-:]+)=(&quot;.*?&quot;)/gi, '<span class="at">$1</span>=<span class="av">$2</span>');
+  }
+
+  function nodeRow(n, depth, isSel) {
+    const cls = Array.from(n.classList || []).slice(0, 2);
+    const own = Array.from(n.childNodes).filter((c) => c.nodeType === 3).map((c) => c.nodeValue).join(' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+    const hidden = isHiddenByMod(n);
+    const row = h('div.node' + (isSel ? '.on' : '') + (hidden ? '.hidden' : ''), {
+      style: { paddingLeft: (6 + depth * 14) + 'px' },
+      onclick: () => select(n),
+      onmouseenter: () => drawHover(n), onmouseleave: hideHover,
+      title: hidden ? 'Hidden by you' : ''
+    });
+    row.innerHTML = U.toTrusted((n.children.length ? '▾ ' : '&nbsp;&nbsp;') + '&lt;<span class="tg">' + n.tagName.toLowerCase() + '</span>' +
+      (n.id ? ' <span class="at">id</span>=<span class="av">"' + U.escapeHTML(n.id) + '"</span>' : '') +
+      (cls.length ? ' <span class="at">class</span>=<span class="av">"' + U.escapeHTML(cls.join(' ')) + '"</span>' : '') + '&gt; ' +
+      (own ? '<span class="tx">' + U.escapeHTML(own) + '</span>' : '') + (hidden ? ' <span class="tx">(hidden)</span>' : ''));
+    return row;
+  }
+
+  function renderHTML() {
+    const el = state.selected;
+    if (!el || !el.isConnected) { els.pb.appendChild(emptySelection()); return; }
+    els.pb.appendChild(elementHeader(el));
+    // Breadcrumbs
+    const chain = [];
+    let n = el;
+    while (n && n !== document.documentElement) { chain.unshift(n); n = n.parentElement; }
+    els.pb.appendChild(h('div.crumbs', chain.slice(-7).map((c) => h('button.crumb' + (c === el ? '.on' : ''), { title: S.label(c), onclick: () => select(c), onmouseenter: () => drawHover(c), onmouseleave: hideHover }, S.label(c)))));
+    // Tree: parent > siblings > selected > children
+    const tree = h('div.tree');
+    const parent = el.parentElement;
+    if (parent && parent !== document.documentElement) {
+      tree.appendChild(nodeRow(parent, 0, false));
+      Array.from(parent.children).slice(0, 80).forEach((c) => {
+        if (U.isOwnNode(c)) return;
+        tree.appendChild(nodeRow(c, 1, c === el));
+        if (c === el) Array.from(el.children).slice(0, 80).forEach((k) => tree.appendChild(nodeRow(k, 2, false)));
+      });
+    } else {
+      tree.appendChild(nodeRow(el, 0, true));
+      Array.from(el.children).slice(0, 80).forEach((k) => { if (!U.isOwnNode(k)) tree.appendChild(nodeRow(k, 1, false)); });
+    }
+    els.pb.appendChild(sech('Structure'));
+    els.pb.appendChild(tree);
+    els.pb.appendChild(h('div.btnrow', [
+      h('button.btn.sm', { onclick: () => duplicateEl(el), html: icon('copy', 14) + ' Duplicate' }),
+      h('button.btn.sm', { onclick: () => toggleHide(el), html: icon(isHiddenByMod(el) ? 'eye' : 'eyeOff', 14) + (isHiddenByMod(el) ? ' Show' : ' Hide') }),
+      h('button.btn.sm', { onclick: () => moveEl(el, -1), html: icon('up', 14) + ' Up' }),
+      h('button.btn.sm', { onclick: () => moveEl(el, 1), html: icon('down', 14) + ' Down' }),
+      h('button.btn.sm.danger', { onclick: () => deleteEl(el), html: icon('trash', 14) + ' Delete' })
+    ]));
+    // Source
+    els.pb.appendChild(sech('HTML source'));
+    let outer = el.outerHTML.replace(/ data-pe-[a-z-]+(="[^"]*")?/g, '');
+    const truncated = outer.length > 8000;
+    if (truncated) outer = outer.slice(0, 8000) + '\n…';
+    els.pb.appendChild(h('div.src', { html: hl(outer) }));
+    // Inner HTML editing
+    if (!VOID.has(el.tagName)) {
+      els.pb.appendChild(sech('Edit inner HTML'));
+      const ta = h('textarea.ta.code', { value: el.innerHTML.replace(/ data-pe-[a-z-]+(="[^"]*")?/g, ''), spellcheck: 'false', rows: 8 });
+      ta.__peKeydown = (e) => tabKey(ta, e);
+      const cm = findMod(el, 'content');
+      els.pb.appendChild(ta);
+      els.pb.appendChild(h('div.hint', 'Scripts, iframes, event handlers and javascript: links are stripped automatically.'));
+      els.pb.appendChild(h('div.btnrow', [
+        h('button.btn.sm.primary', { onclick: () => {
+          if (ta.value.length > 500000) { toast('HTML is too large (> 500 KB).', 'alert', 'err'); return; }
+          upsert(el, 'content', '', { html: U.sanitizeHTML(ta.value) }, 'Edit HTML of ' + S.label(el)); toast('HTML applied', 'check', 'ok'); renderPanel();
+        }, html: icon('check', 14) + ' Apply HTML' }),
+        cm ? h('button.btn.sm.danger', { onclick: () => { removeMods([cm], 'Restore original HTML'); renderPanel(); }, html: icon('reset', 13) + ' Restore original' }) : null
+      ]));
+    }
+    // Insert
+    els.pb.appendChild(sech('Add element'));
+    const TPL = {
+      p: '<p>New paragraph text</p>', h2: '<h2>New heading</h2>', button: '<button type="button">Button</button>',
+      a: '<a href="https://example.com">New link</a>', img: '<img src="https://picsum.photos/400/200" alt="" style="max-width:100%">',
+      div: '<div style="padding:16px;border-radius:12px;background:#f3f4f8;color:#111">New box</div>', hr: '<hr>', custom: ''
+    };
+    const tplSel = h('select.sel', Object.keys(TPL).map((k) => h('option', { value: k }, { p: 'Paragraph', h2: 'Heading', button: 'Button', a: 'Link', img: 'Image', div: 'Box', hr: 'Divider', custom: 'Custom HTML' }[k])));
+    const posSel = h('select.sel', [['afterend', 'After this element'], ['beforebegin', 'Before this element'], ['afterbegin', 'Inside, at start'], ['beforeend', 'Inside, at end']].map((o) => h('option', { value: o[0] }, o[1])));
+    const ta2 = h('textarea.ta.code', { value: TPL.p, rows: 3, spellcheck: 'false', style: { minHeight: '64px' } });
+    ta2.__peKeydown = (e) => tabKey(ta2, e);
+    tplSel.addEventListener('change', () => { ta2.value = TPL[tplSel.value]; });
+    els.pb.appendChild(h('div.field', [h('label', 'Template'), h('div.ctl', [tplSel]), h('span')]));
+    els.pb.appendChild(h('div.field', [h('label', 'Position'), h('div.ctl', [posSel]), h('span')]));
+    els.pb.appendChild(ta2);
+    els.pb.appendChild(h('div.btnrow', [h('button.btn.sm.primary', { onclick: () => insertHTML(el, ta2.value, posSel.value, 'Insert ' + tplSel.options[tplSel.selectedIndex].text.toLowerCase()), html: icon('plus', 14) + ' Insert element' })]));
+  }
+
+  function tabKey(ta, e) {
+    if (e.key !== 'Tab') return false;
+    const s = ta.selectionStart, en = ta.selectionEnd;
+    ta.value = ta.value.slice(0, s) + '  ' + ta.value.slice(en);
+    ta.selectionStart = ta.selectionEnd = s + 2;
+    ta.dispatchEvent(new Event('input'));
+    return true;
+  }
+
+  // ---- CSS tab ---------------------------------------------------------------------
+  function newCssRule(text) {
+    const now = Date.now();
+    const c = { id: U.uid('c'), name: 'Custom rule ' + (store.data.css.length + 1), css: text || '/* Write CSS here — it overrides the site. */\n', enabled: true, important: true, scope: store.settings.defaultScope || 'site', path: location.pathname, createdAt: now, updatedAt: now };
+    commit([{ kind: 'css', id: c.id, before: null, after: c }], 'Add CSS rule');
+    state.tab = 'css';
+    state.focusCss = c.id;
+    if (!state.panelOpen) openPanel('css'); else renderPanel();
+  }
+
+  function updateCss(c, patch, label, coalesce) {
+    const after = Object.assign(U.clone(c), patch, { updatedAt: Date.now() });
+    commit([{ kind: 'css', id: c.id, before: U.clone(c), after }], label, coalesce ? { coalesce: 'css|' + c.id } : null);
+    return after;
+  }
+
+  function renderCSS() {
+    const sel = state.selected && state.selected.isConnected ? S.bestSelector(state.selected) : null;
+    els.pb.appendChild(h('div.hint', 'Custom CSS is applied on top of the site and saved automatically. Selectors, :hover and other pseudo-classes, @media queries and @supports all work. "Override site" adds !important to every declaration.'));
+    els.pb.appendChild(h('div.btnrow', [
+      h('button.btn.sm.primary', { onclick: () => newCssRule(sel ? sel + ' {\n  \n}' : null), html: icon('plus', 14) + (sel ? ' New rule for selection' : ' New rule') }),
+      h('button.btn.sm', { onclick: () => newCssRule((sel || 'body') + ':hover {\n  \n}'), text: ':hover' }),
+      h('button.btn.sm', { onclick: () => newCssRule('@media (max-width: 768px) {\n  ' + (sel || 'body') + ' {\n    \n  }\n}'), text: '@media mobile' }),
+      h('button.btn.sm', { onclick: () => newCssRule('@media (prefers-color-scheme: dark) {\n  ' + (sel || 'body') + ' {\n    \n  }\n}'), text: '@media dark' })
+    ]));
+    const list = store.data.css;
+    if (!list.length) {
+      els.pb.appendChild(h('div.empty', [h('div.big', { html: icon('code', 26) }), h('h4', 'No custom CSS yet'), h('div', 'Create a rule to restyle anything on ' + location.host + '.')]));
+      return;
+    }
+    list.forEach((c) => {
+      const active = store.isActiveScope(c);
+      const st = A.cssStatus(c.id);
+      const status = h('span', st ? (st.ok ? h('span.ok', st.rules + ' rule' + (st.rules === 1 ? '' : 's') + ' active') : h('span.bad', st.error)) : h('span.muted', c.enabled === false ? 'Disabled' : (active ? '' : 'Not active on this page')));
+      const ta = h('textarea.ta.code', { value: c.css, spellcheck: 'false', rows: Math.min(16, Math.max(5, c.css.split('\n').length + 1)) });
+      let cur = c;
+      const save = U.debounce(() => {
+        cur = updateCss(cur, { css: ta.value }, 'Edit CSS "' + cur.name + '"', true);
+        const s2 = A.cssStatus(cur.id);
+        status.textContent = '';
+        status.appendChild(s2 ? (s2.ok ? h('span.ok', s2.rules + ' rule' + (s2.rules === 1 ? '' : 's') + ' active') : h('span.bad', s2.error)) : h('span.muted', 'Saved'));
+      }, 350);
+      ta.addEventListener('input', save);
+      ta.__peKeydown = (e) => tabKey(ta, e);
+      const name = h('input.name', { value: c.name, onchange: (e) => { cur = updateCss(cur, { name: e.target.value || 'Untitled' }, 'Rename CSS rule'); } });
+      const card = h('div.cssrule' + (c.enabled === false ? '.off' : ''), [
+        h('div.top', [
+          name,
+          h('label.switch', { title: c.enabled === false ? 'Enable' : 'Disable' }, [h('input', { type: 'checkbox', checked: c.enabled !== false, onchange: (e) => { updateCss(cur, { enabled: e.target.checked }, (e.target.checked ? 'Enable' : 'Disable') + ' CSS rule'); renderPanel(); } }), h('span')]),
+          h('button.iconbtn.danger', { title: 'Delete rule', html: icon('trash', 14), onclick: async () => {
+            if (await confirmDialog('Delete CSS rule?', '"' + cur.name + '" will be removed from ' + location.host + '. You can undo this.', 'Delete')) {
+              commit([{ kind: 'css', id: cur.id, before: U.clone(store.getCss(cur.id) || cur), after: null }], 'Delete CSS rule'); renderPanel();
+            }
+          } })
+        ]),
+        ta,
+        h('div.foot', [
+          h('label', [h('input', { type: 'checkbox', checked: c.important !== false, onchange: (e) => { cur = updateCss(cur, { important: e.target.checked }, 'Toggle !important'); } }), 'Override site (!important)']),
+          h('div.seg', [
+            h('button' + (c.scope !== 'page' ? '.on' : ''), { onclick: () => { updateCss(cur, { scope: 'site' }, 'CSS scope: site'); renderPanel(); } }, 'Whole site'),
+            h('button' + (c.scope === 'page' ? '.on' : ''), { onclick: () => { updateCss(cur, { scope: 'page', path: location.pathname }, 'CSS scope: page'); renderPanel(); } }, 'This page')
+          ]),
+          status
+        ])
+      ]);
+      els.pb.appendChild(card);
+      if (state.focusCss === c.id) { state.focusCss = null; setTimeout(() => { ta.focus(); const i = ta.value.indexOf('\n  \n'); if (i >= 0) ta.selectionStart = ta.selectionEnd = i + 3; card.scrollIntoView({ block: 'nearest' }); }, 30); }
+    });
+  }
+
+  // ---- Changes tab -----------------------------------------------------------------
+  const TYPE_INFO = {
+    style: ['palette', (m) => m.data.prop, (m) => m.data.value],
+    content: ['type', () => 'Text / content', (m) => m.data.text != null ? m.data.text : String(m.data.html || '').replace(/<[^>]+>/g, ' ')],
+    attr: ['link', (m) => 'Attribute ' + m.data.name, (m) => m.data.value == null ? '(removed)' : m.data.value],
+    image: ['image', () => 'Image source', (m) => (m.data.src || '').slice(0, 120)],
+    hide: ['eyeOff', () => 'Hidden', () => 'display: none'],
+    delete: ['trash', () => 'Deleted', () => 'Removed from view'],
+    insert: ['plus', (m) => m.data.kind === 'duplicate' ? 'Duplicate' : 'Inserted element', (m) => String(m.data.html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80)],
+    move: ['move', () => 'Moved', (m) => (m.data.position === 'beforebegin' ? 'before ' : 'after ') + (m.data.anchor && m.data.anchor.sel)]
+  };
+
+  function modRow(m) {
+    const info = TYPE_INFO[m.type] || ['code', () => m.type, () => ''];
+    const err = m.enabled !== false && store.isActiveScope(m) ? A.errorFor(m.id) : '';
+    const inactive = !store.isActiveScope(m);
+    return h('div.item' + (m.enabled === false ? '.off' : '') + (err ? '.bad' : ''), [
+      h('div.ticon', { html: icon(info[0], 14) }),
+      h('div.main', [
+        h('div.t1', [info[1](m), m.scope === 'page' ? h('span.muted', { style: { fontWeight: 400 } }, ' · ' + m.path) : null]),
+        h('div.t2.mono', { title: String(info[2](m)) }, String(info[2](m)).slice(0, 140)),
+        err ? h('div.err', [h('span', { html: icon('alert', 12) }), err]) : null,
+        inactive ? h('div.t2', 'Applies only on ' + m.path) : null
+      ]),
+      h('button.iconbtn', { title: 'Locate element', html: icon('locate', 14), onclick: () => locateMod(m) }),
+      (m.type === 'style' || m.type === 'attr' || m.type === 'content' || m.type === 'image') ? h('button.iconbtn', { title: 'Edit value', html: icon('type', 14), onclick: () => editModValue(m) }) : null,
+      h('label.switch', { title: m.enabled === false ? 'Enable' : 'Disable' }, [h('input', { type: 'checkbox', checked: m.enabled !== false, onchange: (e) => {
+        commit([{ kind: 'mod', id: m.id, before: U.clone(m), after: Object.assign(U.clone(m), { enabled: e.target.checked, updatedAt: Date.now() }) }], (e.target.checked ? 'Enable ' : 'Disable ') + (m.label || m.type));
+        renderPanel();
+      } }), h('span')]),
+      h('button.iconbtn.danger', { title: 'Delete this change', html: icon('trash', 14), onclick: () => { removeMods([m], 'Delete change: ' + (m.label || m.type)); renderPanel(); } })
+    ]);
+  }
+
+  function locateMod(m) {
+    const el = A.nodeFor(m.id) || S.resolve(m.target, { force: true });
+    if (!el) { toast(A.errorFor(m.id) || 'The element for this change was not found on this page.', 'alert', 'err'); return; }
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    state.tab = 'design';
+    select(el);
+    if (isHiddenByMod(el)) toast('This element is hidden — use the eye button to show it.', 'eyeOff');
+  }
+
+  async function editModValue(m) {
+    const cur = m.type === 'style' ? m.data.value : m.type === 'attr' ? (m.data.value || '') : m.type === 'image' ? m.data.src : (m.data.text != null ? m.data.text : m.data.html);
+    const v = await promptDialog('Edit change', (TYPE_INFO[m.type][1])(m), cur, m.type === 'content');
+    if (v == null) return;
+    const data = U.clone(m.data);
+    if (m.type === 'style') data.value = v;
+    else if (m.type === 'attr') { if (!U.isSafeAttribute(m.data.name, v)) { toast('That value is not allowed.', 'alert', 'err'); return; } data.value = v; }
+    else if (m.type === 'image') { if (!U.isSafeUrl(v)) { toast('That URL is not allowed.', 'alert', 'err'); return; } data.src = v; }
+    else if (m.data.text != null) data.text = v; else data.html = U.sanitizeHTML(v);
+    commit([{ kind: 'mod', id: m.id, before: U.clone(m), after: Object.assign(U.clone(m), { data, updatedAt: Date.now() }) }], 'Edit ' + (m.label || m.type));
+    renderPanel();
+  }
+
+  function renderChanges() {
+    const pb = els.pb;
+    const siteOn = store.data.enabled;
+    pb.appendChild(h('div.item', [
+      h('div.main', [h('div.t1', location.host || store.origin), h('div.t2', store.data.mods.length + ' element changes · ' + store.data.css.length + ' CSS rules saved for this site')]),
+      h('label.switch', { title: 'Apply modifications on this site' }, [h('input', { type: 'checkbox', checked: siteOn, onchange: (e) => setSiteEnabled(e.target.checked) }), h('span')])
+    ]));
+    pb.appendChild(h('div.btnrow', [
+      h('button.btn.sm', { onclick: openDashboard, html: icon('grid', 14) + ' Dashboard' }),
+      h('button.btn.sm', { onclick: () => setPreview(!A.preview), html: icon('eye', 14) + (A.preview ? ' Exit preview' : ' Preview original') }),
+      h('button.btn.sm.danger', { onclick: resetSite, html: icon('reset', 13) + ' Reset site' })
+    ]));
+    const unresolved = A.unresolvedList();
+    if (unresolved.length) pb.appendChild(h('div.banner.err', [h('span', { html: icon('alert', 15) }), h('div', unresolved.length + ' change' + (unresolved.length > 1 ? 's' : '') + ' could not be applied because the element was not found. The site may load it later or may have changed its layout. You can delete or disable these below.')]));
+
+    // Filters
+    const search = h('input.inp', { placeholder: 'Filter changes…', value: state.changesQuery, oninput: U.debounce((e) => { state.changesQuery = e.target.value; renderPanel(); }, 250) });
+    pb.appendChild(h('div', { style: { display: 'flex', gap: '6px', margin: '10px 0' } }, [
+      h('div.seg', [
+        h('button' + (state.changesFilter === 'page' ? '.on' : ''), { onclick: () => { state.changesFilter = 'page'; renderPanel(); } }, 'This page'),
+        h('button' + (state.changesFilter === 'all' ? '.on' : ''), { onclick: () => { state.changesFilter = 'all'; renderPanel(); } }, 'Whole site')
+      ]), search
+    ]));
+    const q = state.changesQuery.toLowerCase();
+    let mods = store.data.mods.filter((m) => state.changesFilter === 'all' || store.isActiveScope(m));
+    if (q) mods = mods.filter((m) => JSON.stringify([m.label, m.data, m.target.sel]).toLowerCase().indexOf(q) !== -1);
+    if (!mods.length) pb.appendChild(h('div.empty', [h('div.big', { html: icon('layers', 26) }), h('h4', 'No changes yet'), h('div', 'Everything you edit is listed here and saved automatically.')]));
+    // Group by element
+    const groups = new Map();
+    mods.forEach((m) => { const k = m.target.key; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(m); });
+    groups.forEach((list) => {
+      const first = list[0];
+      const g = h('div.group', [
+        h('div.grouph', { title: first.target.sel, onclick: () => locateMod(first) }, [h('span', { html: icon('locate', 12) }), first.target.sel]),
+        h('div.list', list.map(modRow))
+      ]);
+      pb.appendChild(g);
+    });
+
+    // Tools
+    pb.appendChild(sech('Find elements'));
+    const fq = h('input.inp', { placeholder: 'CSS selector or text…' });
+    const results = h('div.list');
+    const runFind = () => {
+      results.textContent = '';
+      const val = fq.value.trim();
+      if (!val) return;
+      let found = [];
+      try { found = Array.from(document.querySelectorAll(val)).filter((x) => !U.isOwnNode(x)); } catch (e) { found = []; }
+      if (!found.length) {
+        const lower = val.toLowerCase();
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const seen = new Set();
+        while (walker.nextNode() && found.length < 60) {
+          const t = walker.currentNode, p = t.parentElement;
+          if (!p || seen.has(p) || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(p.tagName) || U.isOwnNode(p)) continue;
+          if (t.nodeValue.toLowerCase().indexOf(lower) !== -1) { seen.add(p); found.push(p); }
+        }
+      }
+      if (!found.length) { results.appendChild(h('div.hint', 'No matching elements.')); return; }
+      results.appendChild(h('div.hint', found.length + ' match' + (found.length > 1 ? 'es' : '') + (found.length > 50 ? ' (showing 50)' : '')));
+      found.slice(0, 50).forEach((x) => results.appendChild(h('div.item', { style: { cursor: 'pointer' }, onclick: () => { x.scrollIntoView({ block: 'center', behavior: 'smooth' }); state.tab = 'design'; select(x); }, onmouseenter: () => drawHover(x), onmouseleave: hideHover }, [
+        h('div.main', [h('div.t1.mono', S.label(x)), h('div.t2', U.normText(x.textContent, 80))])
+      ])));
+    };
+    fq.__peKeydown = (e) => { if (e.key === 'Enter') { runFind(); return true; } return false; };
+    pb.appendChild(h('div', { style: { display: 'flex', gap: '6px' } }, [fq, h('button.btn.sm', { onclick: runFind, html: icon('search', 14) + ' Find' })]));
+    pb.appendChild(results);
+
+    pb.appendChild(sech('Search & replace text'));
+    const fFind = h('input.inp', { placeholder: 'Find text' });
+    const fRepl = h('input.inp', { placeholder: 'Replace with' });
+    const cs = h('input', { type: 'checkbox' });
+    const within = h('input', { type: 'checkbox' });
+    pb.appendChild(h('div', { style: { display: 'grid', gap: '6px' } }, [fFind, fRepl]));
+    pb.appendChild(h('div.foot', { style: { display: 'flex', gap: '14px', margin: '8px 0', color: 'var(--fg-2)', fontSize: '11.5px' } }, [
+      h('label', { style: { display: 'flex', gap: '6px', alignItems: 'center' } }, [cs, 'Match case']),
+      h('label', { style: { display: 'flex', gap: '6px', alignItems: 'center' } }, [within, 'Only inside selected element'])
+    ]));
+    pb.appendChild(h('button.btn.sm.primary', { onclick: () => searchReplace(fFind.value, fRepl.value, cs.checked, within.checked ? state.selected : null), html: icon('replace', 14) + ' Replace all' }));
+  }
+
+  function searchReplace(find, repl, caseSensitive, scopeEl) {
+    if (!find) { toast('Enter the text to find.', 'alert'); return; }
+    const rootEl = scopeEl && scopeEl.isConnected ? scopeEl : document.body;
+    const re = new RegExp(find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? 'g' : 'gi');
+    const parents = new Set();
+    const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const t = walker.currentNode, p = t.parentElement;
+      if (!p || /^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA|TITLE)$/.test(p.tagName) || U.isOwnNode(p) || p.closest('[contenteditable="true"]')) continue;
+      re.lastIndex = 0;
+      if (re.test(t.nodeValue)) parents.add(p);
+      if (parents.size > 500) break;
+    }
+    if (!parents.size) { toast('No matches for "' + find + '"', 'search'); return; }
+    const changes = [];
+    let count = 0;
+    parents.forEach((p) => {
+      if (p.childNodes.length === 1 && p.firstChild.nodeType === 3) {
+        const nv = p.textContent.replace(re, () => { count++; return repl; });
+        changes.push(buildChange(p, 'content', '', { text: nv }, 'Replace text in ' + S.label(p)));
+      } else {
+        const c = p.cloneNode(true);
+        const w = document.createTreeWalker(c, NodeFilter.SHOW_TEXT);
+        while (w.nextNode()) w.currentNode.nodeValue = w.currentNode.nodeValue.replace(re, () => { count++; return repl; });
+        changes.push(buildChange(p, 'content', '', { html: U.sanitizeHTML(c.innerHTML) }, 'Replace text in ' + S.label(p)));
+      }
+    });
+    commit(changes, 'Replace "' + find + '" → "' + repl + '" (' + count + ')');
+    toast('Replaced ' + count + ' occurrence' + (count > 1 ? 's' : '') + ' in ' + parents.size + ' element' + (parents.size > 1 ? 's' : ''), 'check', 'ok', { label: 'Undo', fn: doUndo });
+    renderPanel();
+  }
+
+  // ---- History tab -----------------------------------------------------------------
+  function renderHistory() {
+    const pb = els.pb;
+    pb.appendChild(h('div.btnrow', [
+      h('button.btn.sm', { onclick: doUndo, disabled: !H.canUndo || null, html: icon('undo', 14) + ' Undo' }),
+      h('button.btn.sm', { onclick: doRedo, disabled: !H.canRedo || null, html: icon('redo', 14) + ' Redo' })
+    ]));
+    pb.appendChild(sech('This session'));
+    const entries = H.entries();
+    if (!entries.length) pb.appendChild(h('div.hint', 'No edits yet in this session. Undo history resets when the page reloads — your saved changes do not.'));
+    entries.slice(0, 100).forEach((e, i) => pb.appendChild(h('div.item', [
+      h('div.ticon', { html: icon(i === 0 ? 'check' : 'history', 14) }),
+      h('div.main', [h('div.t1', e.label), h('div.t2', timeAgo(e.time) + ' · ' + e.changes.length + ' change' + (e.changes.length > 1 ? 's' : ''))])
+    ])));
+    pb.appendChild(sech('Saved changes timeline (this site)'));
+    const all = store.data.mods.concat(store.data.css.map((c) => Object.assign({ isCss: true }, c))).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 80);
+    if (!all.length) pb.appendChild(h('div.hint', 'Nothing saved for this site yet.'));
+    all.forEach((m) => pb.appendChild(h('div.item' + (m.enabled === false ? '.off' : ''), [
+      h('div.ticon', { html: icon(m.isCss ? 'code' : (TYPE_INFO[m.type] || ['code'])[0], 14) }),
+      h('div.main', [h('div.t1', m.isCss ? 'CSS: ' + m.name : (m.label || m.type)), h('div.t2', new Date(m.updatedAt || m.createdAt).toLocaleString() + (m.scope === 'page' ? ' · ' + m.path : ' · whole site'))])
+    ])));
+  }
+
+  function timeAgo(t) {
+    const s = Math.round((Date.now() - t) / 1000);
+    if (s < 60) return s + 's ago';
+    if (s < 3600) return Math.round(s / 60) + 'm ago';
+    return new Date(t).toLocaleTimeString();
+  }
+
+  // ======================================================================
+  // Site-level actions
+  // ======================================================================
+  async function setSiteEnabled(on) {
+    await store.setSiteEnabled(on);
+    A.resync();
+    toast(on ? 'Modifications enabled for ' + location.host : 'Modifications disabled for ' + location.host + ' (nothing was deleted)', on ? 'check' : 'eyeOff');
+    renderPanel();
+  }
+
+  async function resetSite() {
+    const n = store.data.mods.length + store.data.css.length;
+    if (!n) { toast('There is nothing to reset on this site.', 'check'); return; }
+    if (!(await confirmDialog('Reset ' + location.host + '?', 'This permanently deletes all ' + n + ' saved change' + (n > 1 ? 's' : '') + ' for this website. Export a backup from the dashboard first if you might need them.', 'Reset site'))) return;
+    A.revertAll();
+    await store.resetSite();
+    H.clear();
+    A.resync();
+    state.selected = null;
+    toast('All changes for this site were removed', 'reset', 'ok');
+    renderPanel(); updateToolbar();
+  }
+
+  function openDashboard() {
+    try { chrome.runtime.sendMessage({ type: 'openDashboard', origin: store.origin }, () => void chrome.runtime.lastError); }
+    catch (e) { toast('Extension was reloaded — refresh this page.', 'alert', 'err'); }
+  }
+
+  // ======================================================================
+  // Toasts, dialogs, shortcuts
+  // ======================================================================
+  let lastToast = '';
+  function toast(msg, ic, kind, action) {
+    if (!root || !state.active) return;
+    if (msg === lastToast && els.toasts.childElementCount) return;
+    lastToast = msg;
+    const t = h('div.toast' + (kind ? '.' + kind : ''), [h('span', { html: icon(ic || 'check', 16) }), h('span', msg)]);
+    if (action) t.appendChild(h('button.act', { onclick: () => { action.fn(); t.remove(); } }, action.label));
+    els.toasts.appendChild(t);
+    while (els.toasts.childElementCount > 3) els.toasts.firstChild.remove();
+    setTimeout(() => { t.style.transition = 'opacity .25s'; t.style.opacity = '0'; setTimeout(() => { t.remove(); if (lastToast === msg) lastToast = ''; }, 260); }, kind === 'err' ? 6000 : 2800);
+  }
+
+  function modal(content, onClose) {
+    state.modalOpen = true;
+    const bg = h('div.modalbg', { onclick: (e) => { if (e.target === bg) close(null); } }, [content]);
+    const close = (v) => { state.modalOpen = false; bg.remove(); if (onClose) onClose(v); };
+    bg.__peKeydown = (e) => { if (e.key === 'Escape') { close(null); return true; } return false; };
+    els.modal.appendChild(bg);
+    return close;
+  }
+
+  function confirmDialog(title, msg, okLabel) {
+    return new Promise((resolve) => {
+      if (!root || !state.active) { resolve(window.confirm(title + '\n\n' + msg)); return; }
+      let close;
+      const ok = h('button.btn.primary', { style: { background: 'var(--danger)' }, onclick: () => close(true) }, okLabel || 'Confirm');
+      const box = h('div.modal', [h('h3', title), h('p', msg), h('div.acts', [h('button.btn', { onclick: () => close(false) }, 'Cancel'), ok])]);
+      close = modal(box, (v) => resolve(!!v));
+      setTimeout(() => ok.focus(), 20);
+    });
+  }
+
+  function promptDialog(title, label, value, multiline) {
+    return new Promise((resolve) => {
+      let close;
+      const inp = multiline ? h('textarea.ta.code', { value: value || '', rows: 8, spellcheck: 'false' }) : h('input.inp.mono', { value: value || '', spellcheck: 'false' });
+      inp.__peKeydown = (e) => { if (e.key === 'Enter' && (!multiline || e.ctrlKey || e.metaKey)) { close(inp.value); return true; } return false; };
+      const box = h('div.modal', [h('h3', title), h('p', label), inp, h('div.acts', [h('button.btn', { onclick: () => close(null) }, 'Cancel'), h('button.btn.primary', { onclick: () => close(inp.value) }, 'Save')])]);
+      close = modal(box, (v) => resolve(v));
+      setTimeout(() => inp.focus(), 20);
+    });
+  }
+
+  function showShortcuts() {
+    const rows = [['Select element', 'Click'], ['Edit text inline', 'Double-click / T / Enter'], ['Save / cancel text', 'Enter / Esc'], ['Hide or show', 'H'], ['Delete', 'Del'], ['Duplicate', 'D'],
+      ['Move (drag / arrows)', 'M'], ['Parent / child', '↑ / ↓'], ['Previous / next sibling', '← / →'], ['Undo', 'Ctrl+Z'], ['Redo', 'Ctrl+Shift+Z / Ctrl+Y'],
+      ['Toggle select / interact mode', 'S'], ['Toggle inspector panel', 'P'], ['Preview original page', 'V'], ['Deselect / exit', 'Esc'], ['Toggle editor (anywhere)', 'Alt+Shift+E'], ['Preview original (anywhere)', 'Alt+Shift+P']];
+    let close;
+    const box = h('div.modal', [h('h3', 'Keyboard shortcuts'), h('p', 'Shortcuts work while editing mode is on and you are not typing in a field.'),
+      h('div.shortcuts', rows.map((r) => [h('span', r[0]), h('span', r[1].split(' / ').map((k, i) => [i ? ' / ' : '', h('span.kbd', k)]))])),
+      h('div.acts', [h('button.btn.primary', { onclick: () => close() }, 'Got it')])]);
+    close = modal(box);
+  }
+
+  function copy(text) {
+    const done = () => toast('Copied: ' + text.slice(0, 80), 'copy', 'ok');
+    try { navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done)); } catch (e) { fallbackCopy(text, done); }
+  }
+  function fallbackCopy(text, done) {
+    const ta = h('textarea', { value: text, style: { position: 'fixed', opacity: '0' } });
+    root.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) { toast('Copy failed', 'alert', 'err'); }
+    ta.remove();
+  }
+
+  // ======================================================================
+  // External events
+  // ======================================================================
+  H.onChange(() => { if (!state.fromPanel) renderPanel(); updateToolbar(); });
+  A.onChange(() => { if (state.panelOpen && els.tabs) renderTabs(); });
+
+  function onExternal() {
+    if (state.selected && !state.selected.isConnected) state.selected = null;
+    renderPanel(); updateToolbar();
+  }
+  function onSettings() {
+    applyTheme();
+    if (els.toolbar && state.active) {
+      // Rebuild toolbar labels if the setting changed
+      const want = !!store.settings.toolbarLabels, has = !!els.toolbar.querySelector('.lbl');
+      if (want !== has) { els.toolbar.remove(); buildToolbar(); placeToolbar(); updateToolbar(); }
+    }
+    renderPanel();
+  }
+
+  function selectContextTarget() {
+    const el = state.lastContext;
+    activate({ select: el && el.isConnected ? el : null, panel: !!el });
+  }
+
+  PE.editor = {
+    activate, deactivate, toggle, installGlobalListeners, onExternal, onSettings, selectContextTarget, setPreview,
+    markReady: () => readyResolve(),
+    get active() { return state.active; }
+  };
+})();
