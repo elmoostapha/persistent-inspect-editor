@@ -52,17 +52,52 @@
       const origNodes = Array.from(el.childNodes);
       if (m.data.text != null) {
         const text = String(m.data.text);
-        if (origNodes.length === 1 && origNodes[0].nodeType === 3) {
-          // Mutate the existing text node so frameworks keep their node reference.
-          const tn = origNodes[0], ov = tn.nodeValue;
-          tn.nodeValue = text;
+        const hasChildElements = el.children && el.children.length > 0;
+        if (!hasChildElements) {
+          if (origNodes.length === 1 && origNodes[0].nodeType === 3) {
+            const tn = origNodes[0], ov = tn.nodeValue;
+            tn.nodeValue = text;
+            return {
+              revert() { if (tn.parentNode === el) tn.nodeValue = ov; else restore(el, origNodes); },
+              verify() { return tn.parentNode === el && tn.nodeValue === text; }
+            };
+          }
+          el.textContent = text;
+          return { revert() { restore(el, origNodes); }, verify() { return el.textContent === text; } };
+        }
+        // Preserve icons (<svg>, <img>, <i>) and child layout wrappers — only update text nodes!
+        const SKIP = { SVG: 1, SCRIPT: 1, STYLE: 1, NOSCRIPT: 1 };
+        const textNodes = [];
+        const walk = (node) => {
+          for (const child of Array.from(node.childNodes || [])) {
+            if (child.nodeType === 3) {
+              if (String(child.nodeValue || '').trim()) textNodes.push(child);
+            } else if (child.nodeType === 1 && !SKIP[child.tagName.toUpperCase()]) {
+              walk(child);
+            }
+          }
+        };
+        walk(el);
+        if (textNodes.length) {
+          const saved = textNodes.map((n) => ({ n, ov: n.nodeValue }));
+          const first = saved[0];
+          const lead = (/^\s+/.exec(first.ov) || [''])[0];
+          const trail = (/\s+$/.exec(first.ov) || [''])[0];
+          const finalVal = (lead && !/^\s/.test(text) ? lead : '') + text + (trail && !/\s$/.test(text) ? trail : '');
+          first.n.nodeValue = finalVal;
+          for (let i = 1; i < saved.length; i++) saved[i].n.nodeValue = '';
           return {
-            revert() { if (tn.parentNode === el) tn.nodeValue = ov; else restore(el, origNodes); },
-            verify() { return el.textContent === text; }
+            revert() { saved.forEach((x) => { if (x.n.parentNode) x.n.nodeValue = x.ov; }); },
+            verify() { return first.n.isConnected && first.n.nodeValue === finalVal; }
           };
         }
-        el.textContent = text;
-        return { revert() { restore(el, origNodes); }, verify() { return el.textContent === text; } };
+        // Container had only icons/elements and no text nodes yet: append text without removing icons
+        const added = document.createTextNode(text);
+        el.appendChild(added);
+        return {
+          revert() { if (added.parentNode) added.parentNode.removeChild(added); },
+          verify() { return added.parentNode === el && added.nodeValue === text; }
+        };
       }
       setSafeHTML(el, m.data.html || '');
       const sig = el.innerHTML;

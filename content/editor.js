@@ -795,6 +795,19 @@
     setTranslateXY(el, b[0] + dx, b[1] + dy, true);
   }
 
+  function visibleTextWithoutIcons(el) {
+    const SKIP = { SVG: 1, SCRIPT: 1, STYLE: 1, NOSCRIPT: 1 };
+    const parts = [];
+    const walk = (node) => {
+      for (const c of Array.from(node.childNodes || [])) {
+        if (c.nodeType === 3) parts.push(c.nodeValue || '');
+        else if (c.nodeType === 1 && !SKIP[c.tagName.toUpperCase()]) walk(c);
+      }
+    };
+    walk(el);
+    return parts.join('').replace(/\s+/g, ' ').trim();
+  }
+
   // ---- Popup text editing (safe — never moves the element) ---------------------
   function startInline(el) {
     if (!el) { toast('Select an element first.', 'cursor'); return; }
@@ -807,7 +820,7 @@
     const titleLabel = (KIND_LABELS[kind] && KIND_LABELS[kind][0]) || 'Text';
     const contentMod = findMod(el, 'content');
     const linkEl = el.closest('a');
-    const origText = el.textContent || '';
+    const origText = (el.children && el.children.length) ? visibleTextWithoutIcons(el) : (el.textContent || '');
     const origHref = linkEl ? (linkEl.getAttribute('href') || '') : '';
 
     let close;
