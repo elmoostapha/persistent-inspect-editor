@@ -65,8 +65,7 @@ function renderStatus(st) {
     ? `${st.appliedCount} applied · ${st.unresolvedCount} element(s) not found`
     : (st.editorActive ? 'Visual editing mode is active' : 'Ready to edit this website');
 
-  $('modCount').textContent = String(st.modCount || 0);
-  $('cssCount').textContent = String(st.cssCount || 0);
+  $('modCount').textContent = String(st.totalCount || st.modCount || 0);
 
   const sv = $('statusVal');
   sv.className = 'stat-val';
@@ -89,7 +88,7 @@ function renderStatus(st) {
 
   const vBtn = $('visualBtn');
   vBtn.classList.toggle('active', !!st.editorActive);
-  $('visualBtnText').textContent = st.editorActive ? 'Exit Visual Editing Mode' : 'Enter Visual Editing Mode';
+  $('visualBtnText').textContent = st.editorActive ? 'Exit Visual Editing' : 'Start Visual Editing';
   $('previewBtnText').textContent = st.preview ? 'Show My Changes' : 'Preview Original';
   $('resetBtn').disabled = (st.totalCount || 0) === 0;
 }
@@ -135,7 +134,6 @@ async function init() {
     if (data) {
       $('statsRow').classList.remove('hidden');
       $('modCount').textContent = String((data.mods || []).length);
-      $('cssCount').textContent = String((data.css || []).length);
     }
     return;
   }
@@ -162,18 +160,6 @@ $('visualBtn').addEventListener('click', async () => {
     renderStatus(st);
     if (entering) window.close();
   }
-});
-
-$('advancedBtn').addEventListener('click', async () => {
-  if (!activeTab) return;
-  await sendTabMessage(activeTab.id, { type: 'activateEditor', panel: true, tab: 'html' });
-  window.close();
-});
-
-$('cssBtn').addEventListener('click', async () => {
-  if (!activeTab) return;
-  await sendTabMessage(activeTab.id, { type: 'activateEditor', panel: true, tab: 'css' });
-  window.close();
 });
 
 $('siteEnabledToggle').addEventListener('change', async (e) => {

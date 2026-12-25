@@ -15,8 +15,8 @@
     active: false, selecting: true, selected: null, hovered: null, panelOpen: false, autoOpened: false,
     tab: 'design', section: 'text', scope: null, moving: false, drag: null, inline: null, dock: 'right',
     tbDrag: null, fromPanel: false, changesFilter: 'page', changesQuery: '', lastContext: null, previewPill: null,
-    openAcc: { icon: true, content: true, presets: true, position: true, colors: true, typo: false, spacing: false, shape: false, advanced: false },
-    iconSearch: '', padSides: false, marSides: false
+    openAcc: { icon: true, content: true, presets: true, position: true, colors: true, typo: false, spacing: false, shape: false },
+    iconSearch: '', padSides: false, marSides: false, clipboard: null
   };
   let host = null, shadow = null, root = null, raf = 0;
   const els = {};
@@ -133,19 +133,21 @@
       grip, brand,
       tbBtn('select', 'cursor', 'Select element (S)', () => { state.selecting = !state.selecting; if (!state.selecting) hideHover(); stopMoving(); updateToolbar(); toast(state.selecting ? 'Select mode — click an element' : 'Interact mode — the page works normally; press S to select again', state.selecting ? 'cursor' : 'hand'); }),
       tbBtn('text', 'type', 'Edit text (T / double-click)', () => startInline(state.selected)),
-      tbBtn('styles', 'palette', 'Edit styles', () => openPanel('design', 'appearance')),
-      tbBtn('html', 'code', 'Inspect HTML', () => openPanel('html')),
+      tbBtn('styles', 'palette', 'Customize', () => openPanel('design')),
+      tbBtn('move', 'move', 'Move with mouse (M)', () => toggleMoving()),
+      h('div.sep'),
+      tbBtn('copy', 'copy', 'Copy element (Ctrl+C)', () => copyEl(state.selected)),
+      tbBtn('paste', 'plus', 'Paste copied element (Ctrl+V)', () => pasteEl(state.selected)),
+      tbBtn('dup', 'layers', 'Duplicate element (D)', () => duplicateEl(state.selected)),
       tbBtn('hide', 'eyeOff', 'Hide / show element (H)', () => toggleHide(state.selected)),
-      tbBtn('delete', 'trash', 'Delete element (Del)', () => deleteEl(state.selected), 'danger'),
-      tbBtn('dup', 'copy', 'Duplicate element (D)', () => duplicateEl(state.selected)),
-      tbBtn('move', 'move', 'Move: drag element / arrow keys (M)', () => toggleMoving()),
+      tbBtn('delete', 'trash', 'Remove element (Del)', () => deleteEl(state.selected), 'danger'),
       h('div.sep'),
       tbBtn('undo', 'undo', 'Undo (Ctrl+Z)', () => doUndo()),
       tbBtn('redo', 'redo', 'Redo (Ctrl+Shift+Z)', () => doRedo()),
       h('div.sep'),
       els.status,
       tbBtn('preview', 'eye', 'Preview original page (V)', () => setPreview(!A.preview)),
-      tbBtn('panel', 'sidebar', 'Advanced inspector (P)', () => state.panelOpen ? closePanel() : openPanel(state.tab)),
+      tbBtn('panel', 'sidebar', 'Customize panel (P)', () => state.panelOpen ? closePanel() : openPanel(state.tab)),
       tbBtn('exit', 'x', 'Exit editing mode (Esc)', () => deactivate(), 'danger')
     ]);
     root.appendChild(els.toolbar);
@@ -197,8 +199,9 @@
   function updateToolbar() {
     if (!els.toolbar) return;
     const has = !!(state.selected && state.selected.isConnected) && !A.preview;
-    ['text', 'hide', 'delete', 'dup', 'move'].forEach((k) => { els['tb_' + k].disabled = !has; });
-    ['styles', 'html'].forEach((k) => { els['tb_' + k].disabled = A.preview; });
+    ['text', 'hide', 'delete', 'copy', 'dup', 'move'].forEach((k) => { els['tb_' + k].disabled = !has; });
+    els.tb_paste.disabled = !has || !state.clipboard;
+    els.tb_styles.disabled = A.preview;
     els.tb_select.classList.toggle('on', state.selecting && !A.preview);
     els.tb_select.disabled = A.preview;
     els.tb_move.classList.toggle('on', state.moving);
@@ -412,6 +415,8 @@
       const kl = k.toLowerCase();
       if (kl === 'z' && !e.shiftKey) { doUndo(); return true; }
       if (kl === 'y' || (kl === 'z' && e.shiftKey)) { doRedo(); return true; }
+      if (kl === 'c' && state.selected && !A.preview) { copyEl(state.selected); return true; }
+      if (kl === 'v' && state.selected && state.clipboard && !A.preview) { pasteEl(state.selected); return true; }
       return false;
     }
     if (e.altKey) return false;
@@ -585,6 +590,25 @@
       Array.from(n.attributes).forEach((a) => { if (a.name.startsWith('data-pe-') || a.name === 'contenteditable') n.removeAttribute(a.name); });
     });
     return U.sanitizeHTML(c.outerHTML);
+  }
+
+  function copyEl(el) {
+    if (!el) return;
+    if (el === document.body || el === document.documentElement) { toast('The whole page cannot be copied.', 'alert', 'err'); return; }
+    const html = cleanCloneHTML(el);
+    if (html.length > 400000) { toast('This element is too large to copy.', 'alert', 'err'); return; }
+    const kind = detectKind(el);
+    const label = (KIND_LABELS[kind] && KIND_LABELS[kind][0]) || 'Element';
+    state.clipboard = { html, label };
+    updateToolbar();
+    renderPanel();
+    toast(label + ' copied — select any spot and click Paste (Ctrl+V)', 'copy', 'ok');
+  }
+
+  function pasteEl(el) {
+    if (!el || !state.clipboard) { toast('Copy an element first.', 'alert'); return; }
+    insertHTML(el, state.clipboard.html, 'afterend', 'Paste ' + state.clipboard.label);
+    toast(state.clipboard.label + ' pasted', 'check', 'ok', { label: 'Undo', fn: doUndo });
   }
 
   function duplicateEl(el) {
@@ -890,7 +914,7 @@
     const dockBtn = h('button.iconbtn', { title: 'Dock left / right', html: icon('dock', 15), onclick: () => { state.dock = state.dock === 'right' ? 'left' : 'right'; els.panel.classList.toggle('left', state.dock === 'left'); } });
     els.panel = h('aside.panel', { style: { display: 'none' } }, [
       h('div.ph', [
-        h('div.title', [h('span.brand', { html: icon('logo', 13) }), 'Inspector']),
+        h('div.title', [h('span.brand', { html: icon('logo', 13) }), 'Customize']),
         h('button.iconbtn', { title: 'Keyboard shortcuts (?)', html: icon('keyboard', 15), onclick: showShortcuts }),
         h('button.iconbtn', { title: 'Open dashboard', html: icon('grid', 15), onclick: openDashboard }),
         dockBtn,
@@ -904,7 +928,7 @@
   function openPanel(tab, section) {
     if (!state.active) { activate({ panel: true, tab }); return; }
     state.panelOpen = true;
-    if (tab) state.tab = tab;
+    if (tab && (tab === 'design' || tab === 'changes' || tab === 'history')) state.tab = tab;
     if (section) state.section = section;
     els.panel.style.display = 'flex';
     renderPanel(); updateToolbar();
@@ -913,8 +937,9 @@
 
   function renderTabs() {
     const unresolved = A.unresolvedList().length;
-    const pageCount = store.activeMods().length + store.activeCss().length;
-    const tabs = [['design', 'Customize'], ['html', 'HTML'], ['css', 'CSS', store.data.css.length], ['changes', 'Changes', pageCount, unresolved], ['history', 'History']];
+    const pageCount = store.activeMods().length;
+    const tabs = [['design', 'Customize'], ['changes', 'Changes', pageCount, unresolved], ['history', 'History']];
+    if (state.tab !== 'design' && state.tab !== 'changes' && state.tab !== 'history') state.tab = 'design';
     els.tabs.textContent = '';
     for (const t of tabs) {
       const b = h('button.tab' + (state.tab === t[0] ? '.on' : ''), { onclick: () => { state.tab = t[0]; renderPanel(); } }, [t[1]]);
@@ -998,24 +1023,27 @@
     return h('div.elhead', [
       h('div.row1', [
         h('span.kind-pill', [h('span', { html: icon(kl[1], 12) }), kl[0]]),
-        h('div.eltag', { title: S.label(el), style: { fontSize: '11.5px', color: 'var(--fg-2)' } }, S.label(el)),
-        mods.length ? h('span.badge', { style: { background: 'var(--accent-soft)', color: 'var(--accent)', borderRadius: '10px', padding: '1px 7px', fontSize: '11px', fontWeight: '600' } }, mods.length + ' edit' + (mods.length > 1 ? 's' : '')) : null
-      ]),
-      h('div.qa', [
-        qb('parent', 'Select parent (↑)', () => el.parentElement && el.parentElement !== document.documentElement && select(el.parentElement)),
-        kind !== 'icon' && kind !== 'image' ? qb('type', 'Edit text on page (T)', () => startInline(el)) : null,
-        qb(isHiddenByMod(el) ? 'eye' : 'eyeOff', isHiddenByMod(el) ? 'Show (H)' : 'Hide (H)', () => toggleHide(el)),
-        qb('copy', 'Duplicate (D)', () => duplicateEl(el)),
-        qb('up', 'Move up', () => moveEl(el, -1)),
-        qb('down', 'Move down', () => moveEl(el, 1)),
-        qb('move', 'Drag to reposition (M)', () => { toggleMoving(); renderPanel(); }, state.moving ? 'on' : ''),
-        qb('reset', 'Reset all changes on this element', () => resetElement(el)),
-        qb('trash', 'Delete (Del)', () => deleteEl(el), 'danger'),
+        mods.length ? h('span.badge', { style: { background: 'var(--accent-soft)', color: 'var(--accent)', borderRadius: '10px', padding: '1px 7px', fontSize: '11px', fontWeight: '600' } }, mods.length + ' edit' + (mods.length > 1 ? 's' : '')) : null,
         h('div', { style: { flex: '1' } }),
-        h('div.seg', { title: 'Where changes to this element apply' }, [
+        h('div.seg', { title: 'Apply changes to the whole website or only this page' }, [
           h('button' + (scope === 'site' ? '.on' : ''), { onclick: () => setScope(el, 'site') }, 'Site'),
           h('button' + (scope === 'page' ? '.on' : ''), { onclick: () => setScope(el, 'page') }, 'Page')
         ])
+      ]),
+      h('div.btnrow', { style: { margin: '8px 0 4px' } }, [
+        h('button.btn.sm', { style: { flex: '1' }, title: 'Copy element (Ctrl+C)', onclick: () => copyEl(el), html: icon('copy', 13) + ' Copy' }),
+        state.clipboard ? h('button.btn.sm.primary', { style: { flex: '1' }, title: 'Paste copied element here (Ctrl+V)', onclick: () => pasteEl(el), html: icon('plus', 13) + ' Paste' }) : null,
+        h('button.btn.sm', { style: { flex: '1' }, title: 'Duplicate element (D)', onclick: () => duplicateEl(el), html: icon('layers', 13) + ' Duplicate' }),
+        h('button.btn.sm.danger', { style: { flex: '1' }, title: 'Remove element (Del)', onclick: () => deleteEl(el), html: icon('trash', 13) + ' Remove' })
+      ]),
+      h('div.qa', [
+        qb('parent', 'Select outer container (↑)', () => el.parentElement && el.parentElement !== document.documentElement && select(el.parentElement)),
+        kind !== 'icon' && kind !== 'image' ? qb('type', 'Edit text on page (T)', () => startInline(el)) : null,
+        qb(isHiddenByMod(el) ? 'eye' : 'eyeOff', isHiddenByMod(el) ? 'Show (H)' : 'Hide (H)', () => toggleHide(el)),
+        qb('up', 'Move before previous item', () => moveEl(el, -1)),
+        qb('down', 'Move after next item', () => moveEl(el, 1)),
+        qb('move', 'Move with mouse (M)', () => { toggleMoving(); renderPanel(); }, state.moving ? 'on' : ''),
+        qb('reset', 'Reset all changes on this item', () => resetElement(el))
       ])
     ]);
   }
@@ -1591,11 +1619,6 @@
       })
     ];
     els.pb.appendChild(accordion('shape', 'Shape, Border & Shadow', 'layers', hasMod(['border-radius', 'border-width', 'border-color', 'box-shadow', 'opacity']), shapeNodes));
-
-    // 7. Developer / Advanced (collapsed by default)
-    const advBox = h('div');
-    renderAdvanced(el, (n) => advBox.appendChild(n));
-    els.pb.appendChild(accordion('advanced', 'Developer & Raw CSS', 'code', false, [advBox]));
   }
 
   function bgImageField(el) {

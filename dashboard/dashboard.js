@@ -180,7 +180,7 @@ function renderSiteList() {
         <span class="pill ${d.enabled ? 'ok' : 'off'}">${d.enabled ? count + ' change' + (count === 1 ? '' : 's') : 'Paused'}</span>
       </div>
       <div class="site-item-meta">
-        <span>${d.mods.length} edits · ${d.css.length} CSS</span>
+        <span>${d.mods.length} saved edit${d.mods.length === 1 ? '' : 's'}</span>
         <span>${d.updatedAt ? new Date(d.updatedAt).toLocaleDateString() : ''}</span>
       </div>
     `;
@@ -287,8 +287,7 @@ function renderSiteDetail() {
         <span class="mod-type">${escapeHTML(m.type)}</span>
         <div class="mod-main">
           <div class="mod-title">${escapeHTML(info.title)}${m.scope === 'page' ? ` <span class="muted">· ${escapeHTML(m.path || '/')}</span>` : ''}</div>
-          <div class="mod-val mono" title="${escapeHTML(info.value)}">${escapeHTML(String(info.value).slice(0, 140))}</div>
-          <div class="mod-sel mono" title="${escapeHTML(m.target && m.target.sel)}">${escapeHTML(m.target && m.target.sel ? m.target.sel : '')}</div>
+          <div class="mod-val" title="${escapeHTML(info.value)}">${escapeHTML(String(info.value).slice(0, 140))}</div>
         </div>
         <div class="mod-acts">
           <button class="btn sm edit-btn">Edit</button>
@@ -296,7 +295,7 @@ function renderSiteDetail() {
             <input type="checkbox" class="toggle-mod" ${m.enabled !== false ? 'checked' : ''}>
             <span></span>
           </label>
-          <button class="btn sm danger del-btn">Delete</button>
+          <button class="btn sm danger del-btn">Remove</button>
         </div>
       `;
       card.querySelector('.toggle-mod').addEventListener('change', async (e) => {
@@ -317,54 +316,7 @@ function renderSiteDetail() {
     box.appendChild(list);
   }
 
-  // Custom CSS rules
-  const sec2 = document.createElement('div');
-  sec2.className = 'section-title';
-  sec2.textContent = `Custom CSS Rules (${d.css.length})`;
-  box.appendChild(sec2);
-
-  if (!d.css.length) {
-    const p = document.createElement('p');
-    p.className = 'muted';
-    p.textContent = 'No custom CSS rules saved for this website.';
-    box.appendChild(p);
-  } else {
-    d.css.forEach((c) => {
-      const card = document.createElement('div');
-      card.className = 'css-card' + (c.enabled === false ? ' off' : '');
-      card.innerHTML = `
-        <div class="css-card-head">
-          <div>
-            <strong>${escapeHTML(c.name || 'Custom CSS')}</strong>
-            <span class="muted"> · ${c.scope === 'page' ? 'Page ' + escapeHTML(c.path || '/') : 'Whole site'}${c.important !== false ? ' · !important' : ''}</span>
-          </div>
-          <div class="mod-acts">
-            <button class="btn sm edit-css-btn">Edit CSS</button>
-            <label class="switch">
-              <input type="checkbox" class="toggle-css" ${c.enabled !== false ? 'checked' : ''}>
-              <span></span>
-            </label>
-            <button class="btn sm danger del-css-btn">Delete</button>
-          </div>
-        </div>
-        <pre class="css-code mono">${escapeHTML(c.css || '')}</pre>
-      `;
-      card.querySelector('.toggle-css').addEventListener('change', async (e) => {
-        c.enabled = e.target.checked;
-        c.updatedAt = Date.now();
-        await saveSite(origin);
-      });
-      card.querySelector('.edit-css-btn').addEventListener('click', () => editCssModal(origin, c));
-      card.querySelector('.del-css-btn').addEventListener('click', async () => {
-        const ok = await confirmModal('Delete CSS rule?', `Remove "${c.name || 'Custom CSS'}" from ${displayHost(origin)}?`, 'Delete');
-        if (!ok) return;
-        d.css = d.css.filter((x) => x.id !== c.id);
-        await saveSite(origin);
-        toast('CSS rule deleted', 'ok');
-      });
-      box.appendChild(card);
-    });
-  }
+  // Legacy CSS rules hidden from non-developer dashboard UI unless present
 }
 
 // ======================================================================
@@ -410,22 +362,18 @@ function editModModal(origin, m) {
     : (m.data.text != null ? m.data.text : (m.data.html || ''));
 
   wrap.innerHTML = `
-    <label class="fld">CSS Selector</label>
-    <input class="inp mono" id="edSel" value="${escapeHTML(m.target && m.target.sel ? m.target.sel : '')}" style="width:100%">
-    <label class="fld">Scope</label>
+    <label class="fld">Where this change applies</label>
     <select class="sel" id="edScope" style="width:100%">
       <option value="site" ${m.scope !== 'page' ? 'selected' : ''}>Whole website</option>
-      <option value="page" ${m.scope === 'page' ? 'selected' : ''}>Page path (${escapeHTML(m.path || '/')})</option>
+      <option value="page" ${m.scope === 'page' ? 'selected' : ''}>This page only (${escapeHTML(m.path || '/')})</option>
     </select>
-    ${editableVal ? `<label class="fld">Value</label><textarea class="ta mono" id="edVal" rows="5">${escapeHTML(curVal)}</textarea>` : ''}
+    ${editableVal ? `<label class="fld">Value</label><textarea class="ta" id="edVal" rows="4">${escapeHTML(curVal)}</textarea>` : ''}
   `;
 
-  openModal('Edit Modification', `${m.type.toUpperCase()} on ${displayHost(origin)}`, wrap, [
+  openModal('Edit Saved Change', `${describeMod(m).title} on ${displayHost(origin)}`, wrap, [
     { label: 'Cancel', onClick: closeModal },
     {
       label: 'Save Changes', cls: 'primary', onClick: async () => {
-        const newSel = wrap.querySelector('#edSel').value.trim();
-        if (newSel && m.target) m.target.sel = newSel;
         m.scope = wrap.querySelector('#edScope').value;
         if (editableVal) {
           const val = wrap.querySelector('#edVal').value;
