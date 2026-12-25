@@ -4,7 +4,11 @@ Visually edit **any website** directly in your browser — like Chrome DevTools'
 
 ## Key Features
 
-- **Visual Editing Mode**: Click any element to highlight and inspect it, edit text inline (double-click or `T`), adjust colors, fonts, sizing, spacing (interactive box model), borders, shadows, filters, images (URL or local upload), links, attributes, visibility, deletion, duplication, and drag-to-move.
+- **No-Code Visual Customizer (Shopify-Style)**: Click any element and customize it with plain-English visual controls — no CSS knowledge required:
+  - **Icon Studio**: Click any icon (`<svg>` or icon font) to swap it from a built-in searchable library of 56 crisp icons, recolor it with palette swatches (even hardcoded-fill SVGs), resize it with a slider, adjust line thickness, rotate, or add a circular/rounded badge.
+  - **One-Click Style Presets**: Restyle buttons (Primary, Pill, Dark, Outline, Soft, Success, Danger, Gradient) and sections/cards (Clean Card, Dark Card, Glass, Highlight) in one click.
+  - **Visual Controls**: Curated color palettes, font style cards, text size/spacing/roundness/shadow/opacity sliders, photo upload + crop/shape/filter sliders, and collapsible accordion sections.
+  - **Developer Mode Still Included**: Collapsible *Developer & Raw CSS* section plus dedicated **HTML** and **CSS** tabs for power users.
 - **Advanced Inspector Panel** (isolated in a closed Shadow DOM so website CSS never breaks the editor):
   - **Design Tab**: Organized into 8 sections — *Text, Appearance, Layout, Typography, Background, Borders, Effects, Advanced*.
   - **HTML Tab**: Interactive parent/sibling/child DOM tree, syntax-highlighted source preview, safe inner-HTML editor, and element insertion templates.

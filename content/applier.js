@@ -104,6 +104,85 @@
       };
     },
 
+    icon(el, m) {
+      const body = String(m.data.body || '');
+      const strokeWidth = String(m.data.strokeWidth || '2');
+      const isSvg = el.tagName.toLowerCase() === 'svg';
+      const origNodes = Array.from(el.childNodes);
+      if (isSvg) {
+        const attrs = ['viewBox', 'fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin'];
+        const savedAttrs = {};
+        attrs.forEach((a) => { savedAttrs[a] = el.hasAttribute(a) ? el.getAttribute(a) : null; });
+        const doc = new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg">' + body + '</svg>', 'image/svg+xml');
+        const parsedSvg = doc.documentElement;
+        while (el.firstChild) el.removeChild(el.firstChild);
+        if (parsedSvg && parsedSvg.tagName.toLowerCase() === 'svg') {
+          Array.from(parsedSvg.childNodes).forEach((n) => el.appendChild(document.importNode(n, true)));
+        }
+        el.setAttribute('viewBox', '0 0 24 24');
+        el.setAttribute('fill', 'none');
+        el.setAttribute('stroke', 'currentColor');
+        el.setAttribute('stroke-width', strokeWidth);
+        el.setAttribute('stroke-linecap', 'round');
+        el.setAttribute('stroke-linejoin', 'round');
+        el.setAttribute('data-pe-icon', m.data.iconId || 'custom');
+        return {
+          revert() {
+            el.removeAttribute('data-pe-icon');
+            attrs.forEach((a) => { if (savedAttrs[a] != null) el.setAttribute(a, savedAttrs[a]); else el.removeAttribute(a); });
+            restore(el, origNodes);
+          },
+          verify() { return el.getAttribute('data-pe-icon') === (m.data.iconId || 'custom'); }
+        };
+      }
+      // Non-SVG icon element (e.g., <i> or icon <span>): replace inner content with an inline SVG
+      const origCls = el.getAttribute('class');
+      const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' + strokeWidth + '" stroke-linecap="round" stroke-linejoin="round" style="display:inline-block;vertical-align:middle">' + body + '</svg>';
+      setSafeHTML(el, svgMarkup);
+      el.setAttribute('data-pe-icon', m.data.iconId || 'custom');
+      return {
+        revert() {
+          el.removeAttribute('data-pe-icon');
+          if (origCls != null) el.setAttribute('class', origCls);
+          restore(el, origNodes);
+        },
+        verify() { return el.getAttribute('data-pe-icon') === (m.data.iconId || 'custom'); }
+      };
+    },
+
+    iconColor(el, m) {
+      const color = String(m.data.color || '');
+      const saved = [];
+      const setP = (node, prop, val) => {
+        saved.push({ node, prop, ov: node.style.getPropertyValue(prop), op: node.style.getPropertyPriority(prop) });
+        node.style.setProperty(prop, val, 'important');
+      };
+      setP(el, 'color', color);
+      const svg = el.tagName.toLowerCase() === 'svg' ? el : (el.querySelector && el.querySelector('svg'));
+      if (svg) {
+        if (svg !== el) setP(svg, 'color', color);
+        const shapes = [svg].concat(Array.from(svg.querySelectorAll('path,circle,rect,line,polyline,polygon,ellipse,g')));
+        shapes.forEach((s) => {
+          const f = s.getAttribute('fill');
+          const st = s.getAttribute('stroke');
+          if (f && f !== 'none' && f !== 'transparent') setP(s, 'fill', color);
+          if (st && st !== 'none' && st !== 'transparent') setP(s, 'stroke', color);
+          if (s !== svg && !f && !st && (!svg.getAttribute('fill') || svg.getAttribute('fill') !== 'none')) {
+            setP(s, 'fill', color);
+          }
+        });
+      }
+      return {
+        revert() {
+          saved.reverse().forEach((x) => {
+            if (x.ov) x.node.style.setProperty(x.prop, x.ov, x.op);
+            else x.node.style.removeProperty(x.prop);
+          });
+        },
+        verify() { return el.style.getPropertyValue('color') === color || el.style.getPropertyValue('color') !== ''; }
+      };
+    },
+
     hide(el) { return setDisplayNone(el); },
 
     delete(el) {

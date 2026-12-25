@@ -8,6 +8,7 @@ const CONTENT_FILES = [
   'content/history.js',
   'content/mutation-observer.js',
   'content/editor-ui.js',
+  'content/icons-library.js',
   'content/editor.js',
   'content/content.js'
 ];

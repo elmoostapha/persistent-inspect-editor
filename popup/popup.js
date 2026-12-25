@@ -47,7 +47,7 @@ async function ensureInjected(tabId) {
       files: [
         'content/util.js', 'content/selector.js', 'content/persistence.js',
         'content/applier.js', 'content/history.js', 'content/mutation-observer.js',
-        'content/editor-ui.js', 'content/editor.js', 'content/content.js'
+        'content/editor-ui.js', 'content/icons-library.js', 'content/editor.js', 'content/content.js'
       ]
     });
     return await sendTabMessage(tabId, { type: 'getStatus' });

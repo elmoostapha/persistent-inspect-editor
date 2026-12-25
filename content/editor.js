@@ -14,7 +14,9 @@
   const state = {
     active: false, selecting: true, selected: null, hovered: null, panelOpen: false, autoOpened: false,
     tab: 'design', section: 'text', scope: null, moving: false, drag: null, inline: null, dock: 'right',
-    tbDrag: null, fromPanel: false, changesFilter: 'page', changesQuery: '', lastContext: null, previewPill: null
+    tbDrag: null, fromPanel: false, changesFilter: 'page', changesQuery: '', lastContext: null, previewPill: null,
+    openAcc: { icon: true, content: true, presets: true, colors: true, typo: false, spacing: false, shape: false, advanced: false },
+    iconSearch: '', padSides: false, marSides: false
   };
   let host = null, shadow = null, root = null, raf = 0;
   const els = {};
@@ -275,13 +277,17 @@
     const p = e.composedPath ? e.composedPath() : [];
     return p.indexOf(host) !== -1;
   }
-  /** Climbs out of page shadow roots: document-level selectors can't reach inside them. */
+  /** Climbs out of page shadow roots and SVG child shapes so icons select cleanly. */
   function pageElement(t) {
     while (t && t.getRootNode && t.getRootNode() !== document) {
       const r = t.getRootNode();
       t = r && r.host ? r.host : null;
     }
     if (!t || t.nodeType !== 1) return null;
+    if (t.namespaceURI === 'http://www.w3.org/2000/svg' && t.tagName.toLowerCase() !== 'svg') {
+      const svg = t.closest && t.closest('svg');
+      if (svg) t = svg;
+    }
     if (t === document.documentElement) return document.body;
     return t;
   }
@@ -767,7 +773,7 @@
   function renderTabs() {
     const unresolved = A.unresolvedList().length;
     const pageCount = store.activeMods().length + store.activeCss().length;
-    const tabs = [['design', 'Design'], ['html', 'HTML'], ['css', 'CSS', store.data.css.length], ['changes', 'Changes', pageCount, unresolved], ['history', 'History']];
+    const tabs = [['design', 'Customize'], ['html', 'HTML'], ['css', 'CSS', store.data.css.length], ['changes', 'Changes', pageCount, unresolved], ['history', 'History']];
     els.tabs.textContent = '';
     for (const t of tabs) {
       const b = h('button.tab' + (state.tab === t[0] ? '.on' : ''), { onclick: () => { state.tab = t[0]; renderPanel(); } }, [t[1]]);
@@ -815,29 +821,57 @@
     ]);
   }
 
+  function detectKind(el) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'svg') return 'icon';
+    if (tag === 'img') return 'image';
+    if ((tag === 'i' || tag === 'span') && !U.normText(el.textContent, 4)) {
+      const cls = String(el.getAttribute('class') || '');
+      if (el.querySelector('svg') || /\b(fa|fas|far|fab|bi|ri-|ti-|lucide|icon|material-icons|material-symbols|glyphicon)\b/i.test(cls)) return 'icon';
+    }
+    if (tag === 'button' || (tag === 'input' && /^(submit|button|reset)$/i.test(el.type)) || el.getAttribute('role') === 'button') return 'button';
+    if (tag === 'a') {
+      const cs = getComputedStyle(el);
+      const bg = cs.backgroundColor;
+      if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent' && parseFloat(cs.paddingLeft) >= 8) return 'button';
+      return 'link';
+    }
+    if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return 'input';
+    if (/^(p|span|li|label|blockquote|strong|em|small|b|u|code|figcaption|dt|dd)$/.test(tag)) return 'text';
+    return 'section';
+  }
+
+  const KIND_LABELS = {
+    icon: ['Icon', 'logo'], image: ['Image', 'image'], button: ['Button', 'cursor'],
+    link: ['Link', 'link'], heading: ['Heading', 'type'], input: ['Form Field', 'type'],
+    text: ['Text', 'type'], section: ['Section / Box', 'layers']
+  };
+
   function elementHeader(el) {
     const mods = A.modsForElement(el);
-    const selector = S.bestSelector(el);
+    const kind = detectKind(el);
+    const kl = KIND_LABELS[kind] || ['Element', 'layers'];
     const scope = scopeNow(el);
     const qb = (ic, tip, fn, cls) => h('button.iconbtn' + (cls ? '.' + cls : ''), { title: tip, html: icon(ic, 15), onclick: fn });
     return h('div.elhead', [
       h('div.row1', [
-        h('div.eltag', { title: S.label(el) }, S.label(el)),
-        mods.length ? h('span.badge', { style: { background: 'var(--accent-soft)', color: 'var(--accent)', borderRadius: '10px', padding: '1px 7px', fontSize: '11px', fontWeight: '600' } }, mods.length + ' change' + (mods.length > 1 ? 's' : '')) : null
+        h('span.kind-pill', [h('span', { html: icon(kl[1], 12) }), kl[0]]),
+        h('div.eltag', { title: S.label(el), style: { fontSize: '11.5px', color: 'var(--fg-2)' } }, S.label(el)),
+        mods.length ? h('span.badge', { style: { background: 'var(--accent-soft)', color: 'var(--accent)', borderRadius: '10px', padding: '1px 7px', fontSize: '11px', fontWeight: '600' } }, mods.length + ' edit' + (mods.length > 1 ? 's' : '')) : null
       ]),
-      h('div.elsel.mono', { title: 'Click to copy selector', onclick: () => copy(selector) }, selector),
       h('div.qa', [
         qb('parent', 'Select parent (↑)', () => el.parentElement && el.parentElement !== document.documentElement && select(el.parentElement)),
-        qb('type', 'Edit text inline (T)', () => startInline(el)),
+        kind !== 'icon' && kind !== 'image' ? qb('type', 'Edit text on page (T)', () => startInline(el)) : null,
         qb(isHiddenByMod(el) ? 'eye' : 'eyeOff', isHiddenByMod(el) ? 'Show (H)' : 'Hide (H)', () => toggleHide(el)),
         qb('copy', 'Duplicate (D)', () => duplicateEl(el)),
         qb('up', 'Move up', () => moveEl(el, -1)),
         qb('down', 'Move down', () => moveEl(el, 1)),
-        qb('locate', 'Scroll into view', () => el.scrollIntoView({ block: 'center', behavior: 'smooth' })),
+        qb('move', 'Drag to reposition (M)', () => { toggleMoving(); renderPanel(); }, state.moving ? 'on' : ''),
         qb('reset', 'Reset all changes on this element', () => resetElement(el)),
         qb('trash', 'Delete (Del)', () => deleteEl(el), 'danger'),
         h('div', { style: { flex: '1' } }),
-        h('div.seg', { title: 'Where new changes to this element apply' }, [
+        h('div.seg', { title: 'Where changes to this element apply' }, [
           h('button' + (scope === 'site' ? '.on' : ''), { onclick: () => setScope(el, 'site') }, 'Site'),
           h('button' + (scope === 'page' ? '.on' : ''), { onclick: () => setScope(el, 'page') }, 'Page')
         ])
@@ -984,106 +1018,408 @@
 
   function sech(t) { return h('div.sech', t); }
 
+  const SWATCHES = [
+    ['transparent', 'Transparent'], ['#ffffff', 'White'], ['#f3f4f6', 'Light Gray'], ['#9ca3af', 'Gray'],
+    ['#1f2937', 'Charcoal'], ['#000000', 'Black'], ['#7c5cff', 'Purple'], ['#2563eb', 'Blue'],
+    ['#0ea5e9', 'Sky'], ['#10b981', 'Green'], ['#f59e0b', 'Amber'], ['#ef4444', 'Red'], ['#ec4899', 'Pink']
+  ];
+  const FRIENDLY_FONTS = [
+    ['Modern Sans', 'Inter, system-ui, -apple-system, sans-serif'],
+    ['Clean Sans', 'Helvetica, Arial, sans-serif'],
+    ['Editorial Serif', 'Georgia, "Times New Roman", serif'],
+    ['Rounded', '"Trebuchet MS", "Segoe UI", sans-serif'],
+    ['Classic', 'Verdana, Geneva, sans-serif'],
+    ['Monospace', '"JetBrains Mono", ui-monospace, monospace']
+  ];
+  const BTN_PRESETS = [
+    ['Primary', { 'background-color': '#7c5cff', color: '#ffffff', 'border-radius': '10px', padding: '10px 20px', 'border-width': '0px', 'font-weight': '600' }],
+    ['Pill', { 'background-color': '#2563eb', color: '#ffffff', 'border-radius': '999px', padding: '10px 24px', 'border-width': '0px', 'font-weight': '600' }],
+    ['Dark', { 'background-color': '#111827', color: '#ffffff', 'border-radius': '10px', padding: '10px 20px', 'border-width': '0px', 'font-weight': '600' }],
+    ['Outline', { 'background-color': 'transparent', color: '#111827', 'border-radius': '10px', padding: '10px 20px', 'border-width': '2px', 'border-style': 'solid', 'border-color': '#111827', 'font-weight': '600' }],
+    ['Soft', { 'background-color': '#ede9fe', color: '#5b21b6', 'border-radius': '10px', padding: '10px 20px', 'border-width': '0px', 'font-weight': '600' }],
+    ['Success', { 'background-color': '#10b981', color: '#ffffff', 'border-radius': '10px', padding: '10px 20px', 'border-width': '0px', 'font-weight': '600' }],
+    ['Danger', { 'background-color': '#ef4444', color: '#ffffff', 'border-radius': '10px', padding: '10px 20px', 'border-width': '0px', 'font-weight': '600' }],
+    ['Gradient', { 'background-image': 'linear-gradient(135deg,#7c5cff,#5b8cff)', color: '#ffffff', 'border-radius': '999px', padding: '10px 24px', 'border-width': '0px', 'font-weight': '600' }]
+  ];
+  const CARD_PRESETS = [
+    ['Clean Card', { 'background-color': '#ffffff', color: '#111827', 'border-radius': '16px', padding: '20px', 'box-shadow': '0 10px 30px rgba(0,0,0,.10)', 'border-width': '1px', 'border-style': 'solid', 'border-color': '#e5e7eb' }],
+    ['Dark Card', { 'background-color': '#18181b', color: '#f4f4f5', 'border-radius': '16px', padding: '20px', 'box-shadow': '0 12px 32px rgba(0,0,0,.35)', 'border-width': '1px', 'border-style': 'solid', 'border-color': '#27272a' }],
+    ['Glass', { 'background-color': 'rgba(255,255,255,0.72)', 'backdrop-filter': 'blur(12px)', 'border-radius': '16px', padding: '20px', 'border-width': '1px', 'border-style': 'solid', 'border-color': 'rgba(255,255,255,0.4)' }],
+    ['Highlight', { 'background-color': '#eef2ff', color: '#1e1b4b', 'border-radius': '14px', padding: '18px', 'border-width': '1px', 'border-style': 'solid', 'border-color': '#c7d2fe' }]
+  ];
+
+  function applyPresetStyles(el, styles, name) {
+    const changes = Object.keys(styles).map((prop) => buildChange(el, 'style', prop, { prop, value: styles[prop] }, prop + ': ' + styles[prop]));
+    commit(changes, 'Apply "' + name + '" style');
+    renderPanel();
+  }
+
+  function accordion(id, title, ic, hasMods, contentNodes) {
+    const isOpen = !!state.openAcc[id];
+    const body = h('div.acc-b', contentNodes);
+    const wrap = h('div.acc' + (isOpen ? '.open' : ''), [
+      h('button.acc-h', { onclick: () => { state.openAcc[id] = !state.openAcc[id]; wrap.classList.toggle('open', state.openAcc[id]); } }, [
+        h('span.acc-ic', { html: icon(ic, 15) }),
+        h('span.acc-t', title),
+        hasMods ? h('span.acc-dot', { title: 'Customized' }) : null,
+        h('span.acc-ch', { html: icon('right', 14) })
+      ]),
+      body
+    ]);
+    return wrap;
+  }
+
+  function visualSlider(el, prop, label, min, max, step, unit, opts) {
+    opts = opts || {};
+    const cur = curStyle(el, prop);
+    const raw = parseFloat(cur.value);
+    const fallback = opts.fallback != null ? opts.fallback : (prop === 'opacity' ? 1 : 0);
+    const val = isNaN(raw) ? fallback : raw;
+    const fmt = (v) => opts.format ? opts.format(v) : (Math.round(v * 100) / 100) + (unit || '');
+    const badge = h('span.vval', fmt(val));
+    const rng = h('input', {
+      type: 'range', min, max, step, value: Math.max(min, Math.min(max, val)),
+      oninput: (e) => {
+        const v = parseFloat(e.target.value);
+        badge.textContent = fmt(v);
+        const cssVal = opts.toCss ? opts.toCss(v) : (v + (unit || ''));
+        if (opts.onSet) opts.onSet(cssVal, v);
+        else setStyle(el, prop, cssVal);
+      }
+    });
+    const rst = cur.mod ? h('button.vrst', { title: 'Reset', onclick: () => { setStyle(el, prop, '', false); renderPanel(); } }, 'Reset') : null;
+    return h('div.vrow', [
+      h('div.vlbl', [h('span', label), h('span', [badge, rst])]),
+      h('div.slider-row', [rng])
+    ]);
+  }
+
+  function visualColor(el, label, currentVal, isMod, onPick, onReset) {
+    const hex = toHex(currentVal);
+    const picker = h('input', { type: 'color', value: hex, oninput: (e) => onPick(e.target.value) });
+    const row = h('div.palette', SWATCHES.map((s) => {
+      const isTrans = s[0] === 'transparent';
+      const active = isTrans ? (currentVal === 'transparent' || currentVal === 'rgba(0, 0, 0, 0)') : (hex === s[0]);
+      return h('button.cswatch' + (isTrans ? '.trans' : '') + (active ? '.on' : ''), {
+        title: s[1],
+        style: isTrans ? null : { background: s[0] },
+        onclick: () => { onPick(s[0]); renderPanel(); }
+      });
+    }).concat([
+      h('label.cpick', { title: 'Pick any custom color' }, [h('span', { html: icon('plus', 12) }), picker])
+    ]));
+    return h('div.vrow', [
+      h('div.vlbl', [h('span', label), h('span', [
+        h('span.vval', currentVal === 'transparent' ? 'None' : hex.toUpperCase()),
+        isMod ? h('button.vrst', { onclick: () => { onReset(); renderPanel(); } }, 'Reset') : null
+      ])]),
+      row
+    ]);
+  }
+
+  function visualPills(label, options, activeVal, onPick) {
+    return h('div.vrow', [
+      label ? h('div.vlbl', [h('span', label)]) : null,
+      h('div.pills', options.map((o) => {
+        const val = Array.isArray(o) ? o[0] : o, text = Array.isArray(o) ? o[1] : o;
+        return h('button.pillbtn' + (activeVal === val ? '.on' : ''), { onclick: () => onPick(val) }, text);
+      }))
+    ]);
+  }
+
+  function renderIconStudio(el) {
+    const lib = PE.iconLib ? PE.iconLib.list : [];
+    const curIconMod = findMod(el, 'icon');
+    const curColorMod = findMod(el, 'iconColor');
+    const curColor = curColorMod ? curColorMod.data.color : getComputedStyle(el).color;
+    const curStroke = curIconMod ? String(curIconMod.data.strokeWidth || '2') : '2';
+
+    const grid = h('div.icgrid');
+    const fillGrid = (q) => {
+      grid.textContent = '';
+      const ql = String(q || '').toLowerCase().trim();
+      const items = ql ? lib.filter((x) => x.name.toLowerCase().includes(ql) || x.tags.includes(ql)) : lib;
+      if (!items.length) { grid.appendChild(h('div.hint', { style: { gridColumn: '1 / -1', textAlign: 'center' } }, 'No icons match "' + q + '"')); return; }
+      items.forEach((item) => {
+        const isOn = curIconMod && curIconMod.data.iconId === item.id;
+        grid.appendChild(h('button.icpick' + (isOn ? '.on' : ''), {
+          title: item.name,
+          html: PE.iconLib.toSvgMarkup(item, 20),
+          onclick: () => {
+            upsert(el, 'icon', '', { iconId: item.id, body: item.body, strokeWidth: curStroke }, 'Change icon to ' + item.name);
+            toast('Icon changed to ' + item.name, 'check', 'ok');
+            renderPanel();
+          }
+        }));
+      });
+    };
+    fillGrid(state.iconSearch);
+
+    const search = h('input.inp', {
+      placeholder: 'Search icons (cart, heart, arrow, star…)',
+      value: state.iconSearch,
+      oninput: (e) => { state.iconSearch = e.target.value; fillGrid(e.target.value); }
+    });
+
+    const curW = Math.round(el.getBoundingClientRect().width) || 24;
+    const sizeSlider = visualSlider(el, 'width', 'Icon size', 12, 128, 2, 'px', {
+      fallback: curW,
+      onSet: (cssVal) => {
+        commit([
+          buildChange(el, 'style', 'width', { prop: 'width', value: cssVal }, 'Icon width ' + cssVal),
+          buildChange(el, 'style', 'height', { prop: 'height', value: cssVal }, 'Icon height ' + cssVal),
+          buildChange(el, 'style', 'font-size', { prop: 'font-size', value: cssVal }, 'Icon size ' + cssVal)
+        ], 'Resize icon', { coalesce: 'iconsize|' + S.describe(el).key });
+      }
+    });
+
+    const colorPicker = visualColor(el, 'Icon color', curColor, !!curColorMod,
+      (c) => upsert(el, 'iconColor', '', { color: c }, 'Icon color ' + c, { coalesce: 'iconcolor|' + S.describe(el).key }),
+      () => { if (curColorMod) removeMods([curColorMod], 'Reset icon color'); }
+    );
+
+    const strokePills = curIconMod ? visualPills('Line thickness', [['1.5', 'Thin'], ['2', 'Normal'], ['2.75', 'Bold']], curStroke, (w) => {
+      upsert(el, 'icon', '', Object.assign({}, curIconMod.data, { strokeWidth: w }), 'Icon thickness');
+      renderPanel();
+    }) : null;
+
+    const curRot = curStyle(el, 'rotate').value || '0deg';
+    const rotPills = visualPills('Rotation', [['0deg', '0°'], ['90deg', '90°'], ['180deg', '180°'], ['270deg', '270°']], curRot, (v) => {
+      setStyle(el, 'rotate', v === '0deg' ? '' : v, false); renderPanel();
+    });
+
+    const badgePresets = h('div.vrow', [
+      h('div.vlbl', [h('span', 'Icon badge style')]),
+      h('div.presets', [
+        ['Plain', { 'background-color': 'transparent', padding: '0px', 'border-radius': '0px', 'box-shadow': 'none' }],
+        ['Circle Badge', { 'background-color': '#ede9fe', padding: '8px', 'border-radius': '999px', 'box-shadow': 'none' }],
+        ['Rounded Box', { 'background-color': '#f3f4f6', padding: '8px', 'border-radius': '10px', 'box-shadow': '0 2px 6px rgba(0,0,0,.08)' }],
+        ['Dark Badge', { 'background-color': '#18181b', padding: '8px', 'border-radius': '10px', 'box-shadow': '0 4px 12px rgba(0,0,0,.25)' }]
+      ].map((p) => h('button.preset', { onclick: () => applyPresetStyles(el, p[1], p[0]) }, p[0])))
+    ]);
+
+    return [
+      h('div.vrow', [h('div.vlbl', [h('span', 'Swap icon'), curIconMod ? h('button.vrst', { onclick: () => { removeMods([curIconMod], 'Restore original icon'); renderPanel(); } }, 'Restore original') : null]), search, grid]),
+      colorPicker,
+      sizeSlider,
+      strokePills,
+      rotPills,
+      badgePresets
+    ];
+  }
+
+  function renderVisualImageSection(el) {
+    const im = findMod(el, 'image');
+    const inp = h('input.inp', { value: im ? im.data.src : (el.getAttribute('src') || ''), placeholder: 'Paste any image link (https://…)', spellcheck: 'false' });
+    const apply = (v) => {
+      v = String(v || '').trim();
+      if (!v) { if (im) removeMods([im], 'Restore image'); renderPanel(); return; }
+      if (!U.isSafeUrl(v)) { toast('That image URL is not allowed.', 'alert', 'err'); return; }
+      upsert(el, 'image', '', { src: v }, 'Replace image');
+      renderPanel();
+    };
+    inp.__peKeydown = (e) => { if (e.key === 'Enter') { apply(inp.value); return true; } return false; };
+    const curFit = curStyle(el, 'object-fit').value;
+    const curRad = curStyle(el, 'border-radius').value;
+    return [
+      h('img.imgprev', { src: el.currentSrc || el.src, alt: '' }),
+      h('div.btnrow', [
+        h('button.btn.sm.primary', { style: { flex: '1' }, onclick: () => pickImage(apply), html: icon('upload', 14) + ' Upload Photo' }),
+        im ? h('button.btn.sm.danger', { onclick: () => { removeMods([im], 'Restore image'); renderPanel(); }, html: icon('reset', 13) + ' Original' }) : null
+      ]),
+      h('div.vrow', [
+        h('div.vlbl', [h('span', 'Or paste image URL')]),
+        h('div', { style: { display: 'flex', gap: '6px' } }, [inp, h('button.btn.sm', { onclick: () => apply(inp.value) }, 'Apply')])
+      ]),
+      visualPills('Crop & Fit', [['cover', 'Fill'], ['contain', 'Fit'], ['fill', 'Stretch']], curFit, (v) => { setStyle(el, 'object-fit', v, false); renderPanel(); }),
+      visualPills('Photo Shape', [['0px', 'Square'], ['10px', 'Rounded'], ['24px', 'Soft'], ['50%', 'Circle']], curRad, (v) => { setStyle(el, 'border-radius', v, false); renderPanel(); }),
+      filterFields(el)
+    ];
+  }
+
+  function renderVisualContentSection(el, kind) {
+    if (kind === 'image') return renderVisualImageSection(el);
+    const out = [];
+    const contentMod = findMod(el, 'content');
+    if (!VOID.has(el.tagName)) {
+      if (el.children.length === 0) {
+        const commitV = U.debounce((v) => { upsert(el, 'content', '', { text: v }, 'Edit text of ' + S.label(el), { coalesce: 'content|' + S.describe(el).key }); }, 280);
+        out.push(h('div.vrow', [
+          h('div.vlbl', [h('span', kind === 'button' ? 'Button label' : 'Text'), contentMod ? h('button.vrst', { onclick: () => { removeMods([contentMod], 'Restore text'); renderPanel(); } }, 'Restore') : null]),
+          h('textarea.ta', { value: el.textContent, rows: kind === 'button' || kind === 'heading' ? 2 : 3, placeholder: 'Type text here…', oninput: (e) => commitV(e.target.value), onchange: () => commitV.flush() })
+        ]));
+      }
+      out.push(h('div.btnrow', [
+        h('button.btn.sm.primary', { style: { flex: '1' }, onclick: () => startInline(el), html: icon('type', 14) + ' Edit directly on page' })
+      ]));
+    }
+    const a = el.closest('a');
+    if (a) {
+      out.push(attrField(a, 'href', 'Link URL'));
+      const isBlank = a.getAttribute('target') === '_blank';
+      out.push(h('div.field', [h('label', 'Open in new tab'), h('div.ctl', [h('label.switch', [h('input', { type: 'checkbox', checked: isBlank, onchange: (e) => {
+        if (e.target.checked) commit([buildChange(a, 'attr', 'target', { name: 'target', value: '_blank' }, 'Open link in new tab'), buildChange(a, 'attr', 'rel', { name: 'rel', value: 'noopener noreferrer' }, 'Set rel')], 'Open link in new tab');
+        else setAttr(a, 'target', null);
+      } }), h('span')])]), h('span')]));
+    }
+    if (/^(INPUT|TEXTAREA)$/.test(el.tagName)) {
+      out.push(attrField(el, 'placeholder', 'Placeholder'));
+      out.push(attrField(el, 'value', 'Default value'));
+    }
+    return out;
+  }
+
   function renderDesign() {
     const el = state.selected;
     if (!el || !el.isConnected) { els.pb.appendChild(emptySelection()); return; }
+    const kind = detectKind(el);
     els.pb.appendChild(elementHeader(el));
-    const chips = h('div.chips', SECTION_NAMES.map((s) => h('button.chip' + (state.section === s[0] ? '.on' : ''), { onclick: () => { state.section = s[0]; renderPanel(); } }, s[1])));
-    els.pb.appendChild(chips);
-    const box = h('div.sec');
-    els.pb.appendChild(box);
-    const add = (n) => box.appendChild(n);
-    switch (state.section) {
-      case 'text': renderTextSection(el, add); break;
-      case 'appearance':
-        add(colorField(el, 'color', 'Text color'));
-        add(colorField(el, 'background-color', 'Background'));
-        add(rangeField(el, 'opacity', 'Opacity', 0, 1, 0.01));
-        add(selectField(el, 'display', 'Display', ['block', 'inline', 'inline-block', 'flex', 'inline-flex', 'grid', 'contents', 'none']));
-        add(selectField(el, 'visibility', 'Visibility', ['visible', 'hidden']));
-        add(selectField(el, 'overflow', 'Overflow', ['visible', 'hidden', 'auto', 'scroll', 'clip']));
-        add(selectField(el, 'cursor', 'Cursor', ['auto', 'default', 'pointer', 'text', 'move', 'grab', 'not-allowed', 'help']));
-        add(selectField(el, 'pointer-events', 'Pointer events', ['auto', 'none']));
-        break;
-      case 'layout':
-        add(sech('Box model'));
-        add(boxModel(el));
-        add(sech('Size'));
-        ['width', 'height', 'min-width', 'max-width', 'min-height', 'max-height'].forEach((p) => add(textField(el, p, p.replace('-', ' ').replace(/^./, (c) => c.toUpperCase()), { placeholder: 'auto' })));
-        add(selectField(el, 'box-sizing', 'Box sizing', ['content-box', 'border-box']));
-        add(sech('Position'));
-        add(selectField(el, 'position', 'Position', ['static', 'relative', 'absolute', 'fixed', 'sticky']));
-        ['top', 'right', 'bottom', 'left'].forEach((p) => add(textField(el, p, p[0].toUpperCase() + p.slice(1), { placeholder: 'auto' })));
-        add(textField(el, 'z-index', 'Z-index'));
-        add(textField(el, 'translate', 'Offset (x y)', { placeholder: '0px 0px' }));
-        add(h('div.btnrow', [
-          h('button.btn.sm', { onclick: () => moveEl(el, -1), html: icon('up', 14) + ' Move up' }),
-          h('button.btn.sm', { onclick: () => moveEl(el, 1), html: icon('down', 14) + ' Move down' }),
-          h('button.btn.sm' + (state.moving ? '.primary' : ''), { onclick: () => { toggleMoving(); renderPanel(); }, html: icon('move', 14) + (state.moving ? ' Dragging on' : ' Drag to move') })
-        ]));
-        add(sech('Flex & grid'));
-        add(selectField(el, 'flex-direction', 'Direction', ['row', 'row-reverse', 'column', 'column-reverse']));
-        add(selectField(el, 'justify-content', 'Justify', ['flex-start', 'center', 'flex-end', 'space-between', 'space-around', 'space-evenly']));
-        add(selectField(el, 'align-items', 'Align items', ['stretch', 'flex-start', 'center', 'flex-end', 'baseline']));
-        add(selectField(el, 'flex-wrap', 'Wrap', ['nowrap', 'wrap', 'wrap-reverse']));
-        add(textField(el, 'gap', 'Gap'));
-        add(textField(el, 'flex', 'Flex'));
-        add(textField(el, 'grid-template-columns', 'Grid columns', { placeholder: 'repeat(3, 1fr)' }));
-        add(selectField(el, 'float', 'Float', ['none', 'left', 'right']));
-        break;
-      case 'typography': {
-        const dl = h('datalist#pe-fonts', FONTS.map((f) => h('option', { value: f })));
-        add(dl);
-        add(textField(el, 'font-family', 'Font family', { list: 'pe-fonts', mono: false }));
-        add(textField(el, 'font-size', 'Font size'));
-        add(selectField(el, 'font-weight', 'Weight', [['100', '100 Thin'], ['200', '200 Extra light'], ['300', '300 Light'], ['400', '400 Regular'], ['500', '500 Medium'], ['600', '600 Semibold'], ['700', '700 Bold'], ['800', '800 Extra bold'], ['900', '900 Black']]));
-        add(selectField(el, 'font-style', 'Style', ['normal', 'italic', 'oblique']));
-        add(colorField(el, 'color', 'Color'));
-        add(textField(el, 'line-height', 'Line height'));
-        add(textField(el, 'letter-spacing', 'Letter spacing'));
-        add(segField(el, 'text-align', 'Align', [['left', 'Left'], ['center', 'Center'], ['right', 'Right'], ['justify', 'Justify']]));
-        add(selectField(el, 'text-transform', 'Transform', ['none', 'uppercase', 'lowercase', 'capitalize']));
-        add(selectField(el, 'text-decoration', 'Decoration', ['none', 'underline', 'line-through', 'overline']));
-        add(selectField(el, 'white-space', 'White space', ['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line']));
-        add(textField(el, 'text-shadow', 'Text shadow', { placeholder: '0 1px 2px rgba(0,0,0,.3)' }));
-        add(h('div.hint', 'Tip: web fonts only render if the site or your system already has them.'));
-        break;
+
+    const hasMod = (props) => props.some((p) => !!findMod(el, 'style', p));
+
+    // 1. Icon Studio (top card when an Icon is selected)
+    if (kind === 'icon') {
+      els.pb.appendChild(accordion('icon', 'Icon Studio', 'logo', !!(findMod(el, 'icon') || findMod(el, 'iconColor')), renderIconStudio(el)));
+    } else {
+      // 1b. Content / Photo / Link card
+      const contentTitle = kind === 'image' ? 'Photo & Adjustments' : (kind === 'button' ? 'Button Text & Link' : (kind === 'link' ? 'Link & Text' : 'Text & Content'));
+      const contentNodes = renderVisualContentSection(el, kind);
+      if (contentNodes.length) {
+        els.pb.appendChild(accordion('content', contentTitle, kind === 'image' ? 'image' : 'type', !!(findMod(el, 'content') || findMod(el, 'image')), contentNodes));
       }
-      case 'background':
-        add(colorField(el, 'background-color', 'Color'));
-        add(bgImageField(el));
-        add(h('div.chips', GRADIENTS.map((g) => h('button.chip', { title: g, style: { width: '38px', height: '24px', background: g, padding: '0' }, onclick: () => { setStyle(el, 'background-image', g, false); renderPanel(); } }))));
-        add(selectField(el, 'background-size', 'Size', ['auto', 'cover', 'contain', ['100% 100%', 'stretch']]));
-        add(selectField(el, 'background-position', 'Position', ['center', 'top', 'bottom', 'left', 'right', 'top left', 'top right', 'bottom left', 'bottom right']));
-        add(selectField(el, 'background-repeat', 'Repeat', ['no-repeat', 'repeat', 'repeat-x', 'repeat-y']));
-        add(selectField(el, 'background-attachment', 'Attachment', ['scroll', 'fixed', 'local']));
-        break;
-      case 'borders':
-        add(textField(el, 'border-width', 'Width'));
-        add(selectField(el, 'border-style', 'Style', ['none', 'solid', 'dashed', 'dotted', 'double', 'groove', 'ridge']));
-        add(colorField(el, 'border-color', 'Color'));
-        add(textField(el, 'border-radius', 'Radius'));
-        add(sech('Corners'));
-        ['border-top-left-radius', 'border-top-right-radius', 'border-bottom-right-radius', 'border-bottom-left-radius'].forEach((p) => add(textField(el, p, p.replace('border-', '').replace('-radius', '').replace(/-/g, ' '))));
-        add(sech('Outline'));
-        add(textField(el, 'outline', 'Outline', { placeholder: '2px solid #7c5cff' }));
-        add(textField(el, 'outline-offset', 'Outline offset'));
-        break;
-      case 'effects':
-        add(shadowField(el));
-        add(rangeField(el, 'opacity', 'Opacity', 0, 1, 0.01));
-        add(filterFields(el));
-        add(sech('Transform'));
-        add(textField(el, 'rotate', 'Rotate', { placeholder: '0deg' }));
-        add(textField(el, 'scale', 'Scale', { placeholder: '1' }));
-        add(textField(el, 'transform', 'Transform', { placeholder: 'skewX(5deg)' }));
-        add(sech('Other'));
-        add(textField(el, 'transition', 'Transition', { placeholder: 'all .2s ease' }));
-        add(selectField(el, 'mix-blend-mode', 'Blend mode', ['normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'difference', 'luminosity']));
-        add(textField(el, 'backdrop-filter', 'Backdrop filter', { placeholder: 'blur(8px)' }));
-        break;
-      case 'advanced': renderAdvanced(el, add); break;
     }
+
+    // 2. One-Click Style Presets (for Buttons, Links, Sections/Cards)
+    if (kind === 'button' || kind === 'link' || kind === 'section') {
+      const list = kind === 'section' ? CARD_PRESETS : BTN_PRESETS;
+      els.pb.appendChild(accordion('presets', kind === 'section' ? 'Card & Section Styles' : 'One-Click Button Styles', 'palette', false, [
+        h('div.presets', list.map((p) => {
+          const st = p[1];
+          return h('button.preset', {
+            style: { background: st['background-image'] || (st['background-color'] !== 'transparent' ? st['background-color'] : ''), color: st.color || '' },
+            onclick: () => applyPresetStyles(el, st, p[0])
+          }, p[0]);
+        }))
+      ]));
+    }
+
+    // 3. Colors & Background
+    const colorNodes = [];
+    if (kind !== 'image' && kind !== 'icon') {
+      const cText = curStyle(el, 'color');
+      colorNodes.push(visualColor(el, 'Text color', cText.value, !!cText.mod,
+        (c) => setStyle(el, 'color', c), () => setStyle(el, 'color', '', false)));
+    }
+    const cBg = curStyle(el, 'background-color');
+    colorNodes.push(visualColor(el, 'Background color', cBg.value, !!cBg.mod,
+      (c) => setStyle(el, 'background-color', c), () => setStyle(el, 'background-color', '', false)));
+    colorNodes.push(h('div.vrow', [
+      h('div.vlbl', [h('span', 'Gradient background'), findMod(el, 'style', 'background-image') ? h('button.vrst', { onclick: () => { setStyle(el, 'background-image', '', false); renderPanel(); } }, 'Clear') : null]),
+      h('div.chips', GRADIENTS.map((g) => h('button.chip', { title: 'Apply gradient', style: { width: '40px', height: '24px', background: g, padding: '0' }, onclick: () => { setStyle(el, 'background-image', g, false); renderPanel(); } })))
+    ]));
+    if (kind === 'section') colorNodes.push(bgImageField(el));
+    els.pb.appendChild(accordion('colors', 'Colors & Background', 'palette', hasMod(['color', 'background-color', 'background-image']), colorNodes));
+
+    // 4. Text Style (for elements with text)
+    if (kind !== 'image' && kind !== 'icon') {
+      const curFont = curStyle(el, 'font-family').value;
+      const curWeight = curStyle(el, 'font-weight').value;
+      const curAlign = curStyle(el, 'text-align').value;
+      const isBold = parseInt(curWeight, 10) >= 600 || curWeight === 'bold';
+      const isItalic = curStyle(el, 'font-style').value === 'italic';
+      const isUnder = (curStyle(el, 'text-decoration').value || '').includes('underline');
+      const isUpper = curStyle(el, 'text-transform').value === 'uppercase';
+
+      const typoNodes = [
+        visualSlider(el, 'font-size', 'Text size', 10, 96, 1, 'px', { fallback: parseFloat(getComputedStyle(el).fontSize) || 16 }),
+        visualPills(null, [['12px', 'XS'], ['14px', 'S'], ['16px', 'M'], ['22px', 'L'], ['32px', 'XL'], ['48px', '2XL']], curStyle(el, 'font-size').value, (v) => { setStyle(el, 'font-size', v, false); renderPanel(); }),
+        h('div.vrow', [
+          h('div.vlbl', [h('span', 'Font'), findMod(el, 'style', 'font-family') ? h('button.vrst', { onclick: () => { setStyle(el, 'font-family', '', false); renderPanel(); } }, 'Reset') : null]),
+          h('div.fontcards', FRIENDLY_FONTS.map((f) => h('button.fontcard' + (curFont === f[1] ? '.on' : ''), {
+            style: { fontFamily: f[1] },
+            onclick: () => { setStyle(el, 'font-family', f[1], false); renderPanel(); }
+          }, [f[0], h('small', 'Aa Bb Cc')])))
+        ]),
+        visualPills('Weight', [['300', 'Light'], ['400', 'Regular'], ['600', 'Semi'], ['700', 'Bold'], ['900', 'Heavy']], String(curWeight), (v) => { setStyle(el, 'font-weight', v, false); renderPanel(); }),
+        h('div.vrow', [
+          h('div.vlbl', [h('span', 'Format')]),
+          h('div.pills', [
+            h('button.pillbtn' + (isBold ? '.on' : ''), { onclick: () => { setStyle(el, 'font-weight', isBold ? '400' : '700', false); renderPanel(); } }, 'Bold'),
+            h('button.pillbtn' + (isItalic ? '.on' : ''), { onclick: () => { setStyle(el, 'font-style', isItalic ? 'normal' : 'italic', false); renderPanel(); } }, 'Italic'),
+            h('button.pillbtn' + (isUnder ? '.on' : ''), { onclick: () => { setStyle(el, 'text-decoration', isUnder ? 'none' : 'underline', false); renderPanel(); } }, 'Underline'),
+            h('button.pillbtn' + (isUpper ? '.on' : ''), { onclick: () => { setStyle(el, 'text-transform', isUpper ? 'none' : 'uppercase', false); renderPanel(); } }, 'CAPS')
+          ])
+        ]),
+        visualPills('Alignment', [['left', 'Left'], ['center', 'Center'], ['right', 'Right'], ['justify', 'Justify']], curAlign, (v) => { setStyle(el, 'text-align', v, false); renderPanel(); }),
+        visualSlider(el, 'line-height', 'Line spacing', 1, 2.5, 0.05, '', { fallback: 1.4 }),
+        visualSlider(el, 'letter-spacing', 'Letter spacing', -2, 12, 0.5, 'px', { fallback: 0 })
+      ];
+      els.pb.appendChild(accordion('typo', 'Text Style', 'type', hasMod(['font-size', 'font-family', 'font-weight', 'text-align', 'line-height']), typoNodes));
+    }
+
+    // 5. Size & Spacing
+    const padVal = parseFloat(getComputedStyle(el).paddingTop) || 0;
+    const marVal = parseFloat(getComputedStyle(el).marginTop) || 0;
+    const spacingNodes = [
+      visualPills('Width', [['auto', 'Auto'], ['25%', '25%'], ['50%', '50%'], ['75%', '75%'], ['100%', 'Full']], curStyle(el, 'width').value, (v) => { setStyle(el, 'width', v, false); renderPanel(); }),
+      visualSlider(el, 'padding', 'Inner spacing (all sides)', 0, 80, 2, 'px', { fallback: padVal }),
+      h('div.btnrow', { style: { marginTop: '-4px' } }, [
+        h('button.btn.sm', { onclick: () => { state.padSides = !state.padSides; renderPanel(); } }, state.padSides ? 'Hide individual sides' : 'Adjust each side…')
+      ]),
+      state.padSides ? h('div.subgrid', ['top', 'right', 'bottom', 'left'].map((s) => visualSlider(el, 'padding-' + s, s[0].toUpperCase() + s.slice(1), 0, 80, 2, 'px', { fallback: parseFloat(getComputedStyle(el)['padding-' + s]) || 0 }))) : null,
+      visualSlider(el, 'margin', 'Outer spacing (all sides)', 0, 80, 2, 'px', { fallback: marVal }),
+      h('div.btnrow', { style: { marginTop: '-4px' } }, [
+        h('button.btn.sm', { onclick: () => { state.marSides = !state.marSides; renderPanel(); } }, state.marSides ? 'Hide individual sides' : 'Adjust each side…')
+      ]),
+      state.marSides ? h('div.subgrid', ['top', 'right', 'bottom', 'left'].map((s) => visualSlider(el, 'margin-' + s, s[0].toUpperCase() + s.slice(1), 0, 80, 2, 'px', { fallback: parseFloat(getComputedStyle(el)['margin-' + s]) || 0 }))) : null,
+      kind === 'section' ? visualPills('Layout direction', [['row', 'Side by side'], ['column', 'Stacked']], curStyle(el, 'flex-direction').value, (v) => {
+        commit([
+          buildChange(el, 'style', 'display', { prop: 'display', value: 'flex' }, 'Layout: flex'),
+          buildChange(el, 'style', 'flex-direction', { prop: 'flex-direction', value: v }, 'Direction: ' + v)
+        ], 'Change layout direction');
+        renderPanel();
+      }) : null,
+      kind === 'section' ? visualSlider(el, 'gap', 'Space between items', 0, 64, 2, 'px', { fallback: parseFloat(getComputedStyle(el).gap) || 0 }) : null
+    ];
+    els.pb.appendChild(accordion('spacing', 'Size & Spacing', 'move', hasMod(['width', 'padding', 'margin', 'padding-top', 'margin-top', 'gap']), spacingNodes));
+
+    // 6. Shape, Border & Shadow
+    const curRad = curStyle(el, 'border-radius').value;
+    const curBw = parseFloat(curStyle(el, 'border-width').value) || 0;
+    const curBs = curStyle(el, 'border-style').value;
+    const curBc = curStyle(el, 'border-color');
+    const curSh = curStyle(el, 'box-shadow').value;
+    const shapeNodes = [
+      visualPills('Corner roundness', [['0px', 'Sharp'], ['6px', 'Subtle'], ['12px', 'Rounded'], ['24px', 'Soft'], ['999px', 'Pill']], curRad, (v) => { setStyle(el, 'border-radius', v, false); renderPanel(); }),
+      visualSlider(el, 'border-radius', 'Custom roundness', 0, 64, 1, 'px', { fallback: parseFloat(getComputedStyle(el).borderRadius) || 0 }),
+      visualSlider(el, 'border-width', 'Border thickness', 0, 12, 1, 'px', {
+        fallback: curBw,
+        onSet: (v, n) => {
+          const ch = [buildChange(el, 'style', 'border-width', { prop: 'border-width', value: v }, 'Border width ' + v)];
+          if (n > 0 && (!curBs || curBs === 'none')) ch.push(buildChange(el, 'style', 'border-style', { prop: 'border-style', value: 'solid' }, 'Border style solid'));
+          commit(ch, 'Border thickness', { coalesce: 'bw|' + S.describe(el).key });
+        }
+      }),
+      visualPills('Border style', [['none', 'None'], ['solid', 'Solid'], ['dashed', 'Dashed'], ['dotted', 'Dotted']], curBs, (v) => { setStyle(el, 'border-style', v, false); renderPanel(); }),
+      visualColor(el, 'Border color', curBc.value, !!curBc.mod, (c) => setStyle(el, 'border-color', c), () => setStyle(el, 'border-color', '', false)),
+      visualPills('Shadow', [
+        ['none', 'None'],
+        ['0 2px 6px rgba(0,0,0,.08)', 'Soft'],
+        ['0 8px 24px rgba(0,0,0,.14)', 'Medium'],
+        ['0 18px 44px rgba(0,0,0,.24)', 'Elevated'],
+        ['0 0 0 3px rgba(124,92,255,.45)', 'Glow']
+      ], curSh, (v) => { setStyle(el, 'box-shadow', v, false); renderPanel(); }),
+      visualSlider(el, 'opacity', 'Visibility / Opacity', 0, 1, 0.05, '', {
+        fallback: parseFloat(getComputedStyle(el).opacity) || 1,
+        format: (v) => Math.round(v * 100) + '%'
+      })
+    ];
+    els.pb.appendChild(accordion('shape', 'Shape, Border & Shadow', 'layers', hasMod(['border-radius', 'border-width', 'border-color', 'box-shadow', 'opacity']), shapeNodes));
+
+    // 7. Developer / Advanced (collapsed by default)
+    const advBox = h('div');
+    renderAdvanced(el, (n) => advBox.appendChild(n));
+    els.pb.appendChild(accordion('advanced', 'Developer & Raw CSS', 'code', false, [advBox]));
   }
 
   function bgImageField(el) {
@@ -1448,6 +1784,8 @@
     content: ['type', () => 'Text / content', (m) => m.data.text != null ? m.data.text : String(m.data.html || '').replace(/<[^>]+>/g, ' ')],
     attr: ['link', (m) => 'Attribute ' + m.data.name, (m) => m.data.value == null ? '(removed)' : m.data.value],
     image: ['image', () => 'Image source', (m) => (m.data.src || '').slice(0, 120)],
+    icon: ['logo', () => 'Icon', (m) => m.data.iconId || 'Custom icon'],
+    iconColor: ['palette', () => 'Icon color', (m) => m.data.color || ''],
     hide: ['eyeOff', () => 'Hidden', () => 'display: none'],
     delete: ['trash', () => 'Deleted', () => 'Removed from view'],
     insert: ['plus', (m) => m.data.kind === 'duplicate' ? 'Duplicate' : 'Inserted element', (m) => String(m.data.html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80)],

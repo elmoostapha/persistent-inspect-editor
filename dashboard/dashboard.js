@@ -92,6 +92,7 @@ function sanitizeMod(m) {
   if (copy.type === 'insert' && copy.data.html != null) copy.data.html = sanitizeHTML(copy.data.html);
   if (copy.type === 'attr' && copy.data.value != null && !isSafeAttribute(copy.data.name, copy.data.value)) return null;
   if (copy.type === 'image' && !isSafeUrl(copy.data.src)) return null;
+  if (copy.type === 'icon' && copy.data.body != null) copy.data.body = sanitizeHTML(copy.data.body);
   return copy;
 }
 
@@ -199,6 +200,8 @@ function describeMod(m) {
     case 'content': return { title: 'Text / HTML content', value: d.text != null ? d.text : String(d.html || '').replace(/<[^>]+>/g, ' ') };
     case 'attr': return { title: `Attribute: ${d.name}`, value: d.value == null ? '(removed)' : d.value };
     case 'image': return { title: 'Image source', value: d.src || '' };
+    case 'icon': return { title: 'Icon swap', value: d.iconId || 'Custom icon' };
+    case 'iconColor': return { title: 'Icon color', value: d.color || '' };
     case 'hide': return { title: 'Hide element', value: 'display: none !important' };
     case 'delete': return { title: 'Delete element', value: 'Removed from view' };
     case 'insert': return { title: d.kind === 'duplicate' ? 'Duplicate element' : 'Insert HTML', value: String(d.html || '').slice(0, 120) };
