@@ -15,7 +15,7 @@
     active: false, selecting: true, selected: null, hovered: null, panelOpen: false, autoOpened: false,
     tab: 'design', section: 'text', scope: null, moving: false, drag: null, inline: null, dock: 'right',
     tbDrag: null, fromPanel: false, changesFilter: 'page', changesQuery: '', lastContext: null, previewPill: null,
-    openAcc: { icon: true, content: true, presets: true, colors: true, typo: false, spacing: false, shape: false, advanced: false },
+    openAcc: { icon: true, content: true, presets: true, position: true, colors: true, typo: false, spacing: false, shape: false, advanced: false },
     iconSearch: '', padSides: false, marSides: false
   };
   let host = null, shadow = null, root = null, raf = 0;
@@ -39,10 +39,17 @@
       els.ovM = h('div.ov-m'); els.ovP = h('div.ov-p');
       els.ovHover = h('div.ov.hover'); els.ovSel = h('div.ov.sel');
       els.tagHover = h('div.tag.hover'); els.tagSel = h('div.tag');
+      els.dragHandle = h('div.drag-handle', { title: 'Drag with your mouse to move this element anywhere (hold Shift to snap 10px)', html: icon('move', 12) + '<span>Move</span>' });
+      els.dragHandle.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || !state.selected || A.preview) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        startElementDrag(e, true);
+      });
+      els.dragCoords = h('div.drag-coords');
       els.toasts = h('div.toasts'); els.modal = h('div');
       els.probe = h('div', { style: { display: 'none' } });
       els.file = h('input', { type: 'file', accept: 'image/*', style: { display: 'none' } });
-      root.append(els.ovM, els.ovP, els.ovHover, els.ovSel, els.tagHover, els.tagSel, els.probe, els.file);
+      root.append(els.ovM, els.ovP, els.ovHover, els.ovSel, els.tagHover, els.tagSel, els.dragHandle, els.dragCoords, els.probe, els.file);
       buildToolbar();
       buildPanel();
       root.append(els.toasts, els.modal);
@@ -230,16 +237,17 @@
     if (!el || !el.isConnected) {
       if (el && !el.isConnected) { state.selected = null; renderPanel(); updateToolbar(); }
       setBox(els.ovSel, null, false); setBox(els.ovM, null, false); setBox(els.ovP, null, false); els.tagSel.style.display = 'none';
+      if (els.dragHandle) els.dragHandle.style.display = 'none';
       lastSelKey = '';
       return;
     }
     const r = el.getBoundingClientRect();
-    const key = [r.left, r.top, r.width, r.height, state.moving].join(',');
+    const key = [r.left, r.top, r.width, r.height, state.moving, !!state.inline, !!state.drag].join(',');
     if (key === lastSelKey) return;
     lastSelKey = key;
     const visible = r.width > 0 || r.height > 0;
     setBox(els.ovSel, r, visible);
-    els.ovSel.classList.toggle('moving', state.moving);
+    els.ovSel.classList.toggle('moving', state.moving || !!state.drag);
     if (visible) {
       const cs = getComputedStyle(el);
       const m = ['top', 'right', 'bottom', 'left'].map((s) => parseFloat(cs['margin-' + s]) || 0);
@@ -249,8 +257,21 @@
       setBox(els.ovP, { left: r.left + b[3], top: r.top + b[0], width: r.width - b[1] - b[3], height: r.height - b[0] - b[2] }, p.some(Boolean));
       els.ovP.style.clipPath = 'none';
       placeTag(els.tagSel, r, S.label(el), Math.round(r.width) + ' × ' + Math.round(r.height));
+      if (els.dragHandle && !state.inline && !A.preview && el !== document.body) {
+        els.dragHandle.style.display = 'flex';
+        const hw = 66, hh = 22;
+        let top = r.top - hh - 4;
+        if (top < 4) top = r.bottom + 4;
+        if (top > window.innerHeight - hh - 4) top = Math.max(4, r.top + 4);
+        const left = Math.max(4, Math.min(window.innerWidth - hw - 4, r.right - hw));
+        els.dragHandle.style.top = top + 'px';
+        els.dragHandle.style.left = left + 'px';
+      } else if (els.dragHandle) {
+        els.dragHandle.style.display = 'none';
+      }
     } else {
       setBox(els.ovM, null, false); setBox(els.ovP, null, false);
+      if (els.dragHandle) els.dragHandle.style.display = 'none';
       placeTag(els.tagSel, { left: 12, top: 60, bottom: 60 }, S.label(el), 'hidden');
     }
   }
@@ -306,15 +327,16 @@
       if (e.type === 'mousedown' || e.type === 'pointerdown') finishInline(true);
     }
     if (!state.selecting || A.preview) return;
-    // Drag-to-move
-    if (state.moving && state.selected && e.type === 'pointerdown' && state.selected.contains(t) && e.button === 0) {
+    // Direct drag-to-move: works automatically on the selected element (or whenever Move mode is active)
+    if (state.selected && state.selected !== document.body && e.type === 'pointerdown' && state.selected.contains(t) && e.button === 0) {
       e.preventDefault(); e.stopImmediatePropagation();
-      startElementDrag(e);
+      startElementDrag(e, state.moving);
       return;
     }
     e.preventDefault();
     e.stopImmediatePropagation();
     if (e.type === 'click' && e.button === 0) {
+      if (state.justDragged) { state.justDragged = false; return; }
       const el = pageElement(t);
       if (el) select(el);
     } else if (e.type === 'dblclick') {
@@ -600,26 +622,70 @@
     return [parseFloat(p[0]) || 0, parseFloat(p[1]) || 0];
   }
 
-  function startElementDrag(e) {
+  function setTranslateXY(el, x, y, coalesce) {
+    const ch = [];
+    if (getComputedStyle(el).display === 'inline') {
+      ch.push(buildChange(el, 'style', 'display', { prop: 'display', value: 'inline-block' }, 'display: inline-block'));
+    }
+    ch.push(buildChange(el, 'style', 'translate', { prop: 'translate', value: x + 'px ' + y + 'px' }, 'Move (' + x + 'px, ' + y + 'px)'));
+    commit(ch, 'Move ' + S.label(el), coalesce ? { coalesce: 'move|' + S.describe(el).key } : null);
+  }
+
+  function startElementDrag(e, immediate) {
     const el = state.selected;
+    if (!el || el === document.body) return;
     const ov = el.style.getPropertyValue('translate'), op = el.style.getPropertyPriority('translate');
+    const od = el.style.getPropertyValue('display'), odp = el.style.getPropertyPriority('display');
+    const wasInline = getComputedStyle(el).display === 'inline';
     const base = parseTranslate(curStyle(el, 'translate').value);
-    state.drag = { x: e.clientX, y: e.clientY, base, ov, op, cur: base };
+    let started = !!immediate;
+    state.drag = { x: e.clientX, y: e.clientY, base, ov, op, od, odp, wasInline, cur: base };
+    const showCoords = (ev, nx, ny) => {
+      if (!els.dragCoords) return;
+      els.dragCoords.style.display = 'block';
+      els.dragCoords.textContent = 'X: ' + (nx >= 0 ? '+' : '') + nx + 'px   Y: ' + (ny >= 0 ? '+' : '') + ny + 'px';
+      els.dragCoords.style.left = Math.min(window.innerWidth - 150, ev.clientX + 14) + 'px';
+      els.dragCoords.style.top = Math.max(8, ev.clientY - 34) + 'px';
+    };
+    if (started && els.dragHandle) els.dragHandle.classList.add('dragging');
     const move = (ev) => {
+      const dx = ev.clientX - state.drag.x, dy = ev.clientY - state.drag.y;
+      if (!started) {
+        if (Math.hypot(dx, dy) < 4) return;
+        started = true;
+        if (els.dragHandle) els.dragHandle.classList.add('dragging');
+      }
       ev.preventDefault(); ev.stopImmediatePropagation();
-      const nx = Math.round(base[0] + ev.clientX - state.drag.x), ny = Math.round(base[1] + ev.clientY - state.drag.y);
+      let nx = Math.round(base[0] + dx), ny = Math.round(base[1] + dy);
+      if (ev.shiftKey) { nx = Math.round(nx / 10) * 10; ny = Math.round(ny / 10) * 10; }
       state.drag.cur = [nx, ny];
       PE.editingLock = el;
-      A.mutate(() => el.style.setProperty('translate', nx + 'px ' + ny + 'px', 'important'));
+      A.mutate(() => {
+        if (wasInline) el.style.setProperty('display', 'inline-block', 'important');
+        el.style.setProperty('translate', nx + 'px ' + ny + 'px', 'important');
+      });
+      showCoords(ev, nx, ny);
     };
     const up = (ev) => {
-      ev.preventDefault(); ev.stopImmediatePropagation();
       window.removeEventListener('pointermove', move, true); window.removeEventListener('pointerup', up, true);
+      if (els.dragHandle) els.dragHandle.classList.remove('dragging');
+      if (els.dragCoords) els.dragCoords.style.display = 'none';
       const d = state.drag; state.drag = null; PE.editingLock = null;
-      // restore the pre-drag inline value, then commit so the applier records the true original
-      A.mutate(() => { if (d.ov) el.style.setProperty('translate', d.ov, d.op); else el.style.removeProperty('translate'); });
-      if (d.cur[0] !== d.base[0] || d.cur[1] !== d.base[1]) setStyle(el, 'translate', d.cur[0] + 'px ' + d.cur[1] + 'px', false);
-      else A.applyAll();
+      if (!started) return;
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      state.justDragged = true;
+      setTimeout(() => { state.justDragged = false; }, 120);
+      // restore pre-drag inline styles, then commit cleanly so undo restores original
+      A.mutate(() => {
+        if (d.ov) el.style.setProperty('translate', d.ov, d.op); else el.style.removeProperty('translate');
+        if (d.wasInline) { if (d.od) el.style.setProperty('display', d.od, d.odp); else el.style.removeProperty('display'); }
+      });
+      if (d.cur[0] !== d.base[0] || d.cur[1] !== d.base[1]) {
+        setTranslateXY(el, d.cur[0], d.cur[1], false);
+        toast('Moved to X: ' + d.cur[0] + 'px, Y: ' + d.cur[1] + 'px', 'move', 'ok');
+      } else {
+        A.applyAll();
+      }
       renderPanel();
     };
     window.addEventListener('pointermove', move, true); window.addEventListener('pointerup', up, true);
@@ -627,7 +693,7 @@
 
   function nudge(el, dx, dy) {
     const b = parseTranslate(curStyle(el, 'translate').value);
-    setStyle(el, 'translate', (b[0] + dx) + 'px ' + (b[1] + dy) + 'px');
+    setTranslateXY(el, b[0] + dx, b[1] + dy, true);
   }
 
   // ---- Inline text editing -----------------------------------------------------
@@ -1301,6 +1367,41 @@
           }, p[0]);
         }))
       ]));
+    }
+
+    // 2.5 Position & Move with Mouse
+    if (el !== document.body) {
+      const posXY = parseTranslate(curStyle(el, 'translate').value);
+      const movedMod = findMod(el, 'style', 'translate');
+      const xBadge = h('span.vval', (posXY[0] >= 0 ? '+' : '') + posXY[0] + 'px');
+      const yBadge = h('span.vval', (posXY[1] >= 0 ? '+' : '') + posXY[1] + 'px');
+      const xSlider = h('input', {
+        type: 'range', min: -600, max: 600, step: 1, value: Math.max(-600, Math.min(600, posXY[0])),
+        oninput: (e) => { posXY[0] = parseInt(e.target.value, 10); xBadge.textContent = (posXY[0] >= 0 ? '+' : '') + posXY[0] + 'px'; setTranslateXY(el, posXY[0], posXY[1], true); }
+      });
+      const ySlider = h('input', {
+        type: 'range', min: -600, max: 600, step: 1, value: Math.max(-600, Math.min(600, posXY[1])),
+        oninput: (e) => { posXY[1] = parseInt(e.target.value, 10); yBadge.textContent = (posXY[1] >= 0 ? '+' : '') + posXY[1] + 'px'; setTranslateXY(el, posXY[0], posXY[1], true); }
+      });
+      const posNodes = [
+        h('div.hint', 'Grab the purple Move handle or click-and-drag this element directly with your mouse to slide it anywhere. Hold Shift to snap by 10px.'),
+        h('div.btnrow', [
+          h('button.btn.sm' + (state.moving ? '.primary' : ''), { style: { flex: '1' }, onclick: () => { toggleMoving(); renderPanel(); }, html: icon('move', 14) + (state.moving ? ' Mouse Move On' : ' Move with Mouse') }),
+          movedMod ? h('button.btn.sm.danger', { onclick: () => { setStyle(el, 'translate', '', false); renderPanel(); }, html: icon('reset', 13) + ' Reset' }) : null
+        ]),
+        h('div.vrow', [h('div.vlbl', [h('span', 'Horizontal (Left ↔ Right)'), xBadge]), h('div.slider-row', [xSlider])]),
+        h('div.vrow', [h('div.vlbl', [h('span', 'Vertical (Up ↕ Down)'), yBadge]), h('div.slider-row', [ySlider])]),
+        h('div.vrow', [
+          h('div.vlbl', [h('span', 'Nudge slightly (5px)')]),
+          h('div.pills', [
+            h('button.pillbtn', { onclick: () => { nudge(el, -5, 0); renderPanel(); } }, '← Left'),
+            h('button.pillbtn', { onclick: () => { nudge(el, 0, -5); renderPanel(); } }, '↑ Up'),
+            h('button.pillbtn', { onclick: () => { nudge(el, 0, 5); renderPanel(); } }, '↓ Down'),
+            h('button.pillbtn', { onclick: () => { nudge(el, 5, 0); renderPanel(); } }, '→ Right')
+          ])
+        ])
+      ];
+      els.pb.appendChild(accordion('position', 'Position & Move', 'move', !!movedMod, posNodes));
     }
 
     // 3. Colors & Background

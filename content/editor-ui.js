@@ -115,6 +115,14 @@ input, select, textarea { font: inherit; color: var(--fg); }
   font: 600 11px/1.3 "JetBrains Mono", Menlo, Consolas, monospace; white-space: nowrap; max-width: 60vw; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 4px 14px rgba(0,0,0,.3); }
 .tag.hover { background: var(--accent-2); }
 .tag .dim { opacity: .75; font-weight: 400; margin-left: 6px; }
+.drag-handle { position: fixed; pointer-events: auto; z-index: 5; display:none; align-items:center; gap: 4px; padding: 3px 8px; border-radius: 6px;
+  background: var(--accent); color: #fff; font: 600 11px/1.3 Inter, system-ui, sans-serif; cursor: grab; user-select: none;
+  box-shadow: 0 4px 14px rgba(0,0,0,.32); transition: filter .12s, transform .1s; }
+.drag-handle:hover { filter: brightness(1.12); }
+.drag-handle:active, .drag-handle.dragging { cursor: grabbing; background: var(--accent-2); }
+.drag-coords { position: fixed; pointer-events: none; z-index: 20; display:none; padding: 4px 9px; border-radius: 7px;
+  background: #11131b; color: #fff; border: 1px solid rgba(255,255,255,.15);
+  font: 600 11px/1.3 "JetBrains Mono", Menlo, Consolas, monospace; box-shadow: 0 8px 20px rgba(0,0,0,.4); }
 
 /* Toolbar */
 .toolbar { position: fixed; z-index: 10; display: flex; align-items: center; gap: 2px; padding: 5px; background: var(--bg); border: 1px solid var(--line);
