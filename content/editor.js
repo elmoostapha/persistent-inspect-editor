@@ -795,86 +795,83 @@
     setTranslateXY(el, b[0] + dx, b[1] + dy, true);
   }
 
-  // ---- Inline text editing -----------------------------------------------------
+  // ---- Popup text editing (safe — never moves the element) ---------------------
   function startInline(el) {
     if (!el) { toast('Select an element first.', 'cursor'); return; }
     if (A.preview) return;
-    if (VOID.has(el.tagName)) { toast('This element has no editable text. Use the Text tab to change its source or attributes.', 'alert'); openPanel('design', 'text'); return; }
-    if (state.inline) finishInline(true);
+    if (VOID.has(el.tagName)) { toast('This item does not have editable text.', 'alert'); openPanel('design'); return; }
     stopMoving();
-    const origList = Array.from(el.childNodes);
-    const s = {
-      el, origList,
-      origVals: origList.map((n) => (n.nodeType === 3 ? n.nodeValue : null)),
-      clones: origList.map((n) => n.cloneNode(true)),
-      beforeHTML: el.innerHTML,
-      prevCE: el.getAttribute('contenteditable')
-    };
-    state.inline = s;
-    PE.editingLock = el;
-    A.mutate(() => { el.setAttribute('contenteditable', 'true'); el.setAttribute('data-pe-editing', ''); });
-    try {
-      el.focus({ preventScroll: true });
-      const r = document.createRange(); r.selectNodeContents(el); r.collapse(false);
-      const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
-    } catch (e) { /* ignore */ }
-    showInlineBar(el);
-    hideHover();
-  }
+    if (state.modalOpen) return;
 
-  function showInlineBar(el) {
-    if (els.inbar) els.inbar.remove();
-    const cmd = (c) => () => { try { document.execCommand(c, false, null); } catch (e) { /* ignore */ } };
-    const b = (ic, tip, fn) => h('button.iconbtn', { title: tip, html: icon(ic, 15), onclick: fn });
-    els.inbar = h('div.inbar', [
-      b('bold', 'Bold', cmd('bold')), b('italic', 'Italic', cmd('italic')), b('underline', 'Underline', cmd('underline')),
-      b('link', 'Make link', () => {
-        const url = window.prompt('Link URL', 'https://');
-        if (url && U.isSafeUrl(url)) { try { document.execCommand('createLink', false, url); } catch (e) { /* ignore */ } }
-        else if (url) toast('That URL is not allowed.', 'alert', 'err');
-      }),
-      b('reset', 'Clear formatting', cmd('removeFormat')),
-      h('div.sep'),
-      h('button.btn.sm', { onclick: () => finishInline(false) }, 'Cancel'),
-      h('button.btn.sm.primary', { onclick: () => finishInline(true), html: icon('check', 14) + ' Save' })
-    ]);
-    root.appendChild(els.inbar);
-    const r = el.getBoundingClientRect();
-    const top = r.top > 56 ? r.top - 46 : Math.min(window.innerHeight - 50, r.bottom + 8);
-    els.inbar.style.top = top + 'px';
-    els.inbar.style.left = Math.max(8, Math.min(window.innerWidth - 330, r.left)) + 'px';
-  }
+    const kind = detectKind(el);
+    const titleLabel = (KIND_LABELS[kind] && KIND_LABELS[kind][0]) || 'Text';
+    const contentMod = findMod(el, 'content');
+    const linkEl = el.closest('a');
+    const origText = el.textContent || '';
+    const origHref = linkEl ? (linkEl.getAttribute('href') || '') : '';
 
-  function finishInline(save) {
-    const s = state.inline;
-    if (!s) return;
-    state.inline = null;
-    if (els.inbar) { els.inbar.remove(); els.inbar = null; }
-    const el = s.el;
-    const afterHTML = el.innerHTML;
-    const hasEls = el.children.length > 0;
-    const data = hasEls ? { html: U.sanitizeHTML(afterHTML) } : { text: el.textContent };
-    A.mutate(() => {
-      if (s.prevCE == null) el.removeAttribute('contenteditable'); else el.setAttribute('contenteditable', s.prevCE);
-      el.removeAttribute('data-pe-editing');
-      // Restore the pre-edit DOM (keeping original nodes where possible), then commit the mod on top.
-      const cur = Array.from(el.childNodes);
-      if (cur.length === s.origList.length && cur.every((n, i) => n === s.origList[i])) {
-        s.origList.forEach((n, i) => { if (s.origVals[i] != null) n.nodeValue = s.origVals[i]; });
-      }
-      if (el.innerHTML !== s.beforeHTML) {
-        while (el.firstChild) el.removeChild(el.firstChild);
-        s.clones.forEach((n) => el.appendChild(n));
-      }
+    let close;
+    const ta = h('textarea.ta', {
+      value: origText,
+      rows: origText.length > 80 ? 6 : 4,
+      placeholder: 'Type your text here…',
+      style: { fontSize: '13.5px', lineHeight: '1.5' }
     });
-    PE.editingLock = null;
-    try { el.blur(); } catch (e) { /* ignore */ }
-    if (save && afterHTML !== s.beforeHTML) {
-      upsert(el, 'content', '', data, 'Edit text of ' + S.label(el));
-      toast('Text saved', 'check', 'ok');
+    const hrefInp = linkEl ? h('input.inp', {
+      value: origHref,
+      placeholder: 'https://example.com',
+      spellcheck: 'false',
+      style: { marginTop: '4px' }
+    }) : null;
+
+    const save = () => {
+      const nextText = ta.value;
+      const changes = [];
+      if (nextText !== origText) {
+        changes.push(buildChange(el, 'content', '', { text: nextText }, 'Edit ' + titleLabel.toLowerCase() + ' text'));
+      }
+      if (linkEl && hrefInp && hrefInp.value.trim() !== origHref) {
+        const u = hrefInp.value.trim();
+        if (u && !U.isSafeUrl(u)) { toast('That link URL is not allowed.', 'alert', 'err'); return; }
+        changes.push(buildChange(linkEl, 'attr', 'href', { name: 'href', value: u || null }, 'Change link URL'));
+      }
+      close();
+      if (changes.length) {
+        commit(changes, 'Edit ' + titleLabel.toLowerCase());
+        toast('Text saved', 'check', 'ok', { label: 'Undo', fn: doUndo });
+        renderPanel();
+      }
+    };
+
+    ta.__peKeydown = (e) => {
+      if (e.key === 'Escape') { close(); return true; }
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { save(); return true; }
+      return false;
+    };
+    if (hrefInp) {
+      hrefInp.__peKeydown = (e) => {
+        if (e.key === 'Escape') { close(); return true; }
+        if (e.key === 'Enter') { save(); return true; }
+        return false;
+      };
     }
-    renderPanel();
+
+    const box = h('div.modal', [
+      h('h3', 'Edit ' + titleLabel),
+      h('p', 'Edit the text safely below without moving anything on the page. Press Ctrl+Enter to save or Esc to cancel.'),
+      h('div.vrow', [h('div.vlbl', [h('span', 'Content')]), ta]),
+      linkEl ? h('div.vrow', { style: { marginTop: '10px' } }, [h('div.vlbl', [h('span', 'Link destination (optional)')]), hrefInp]) : null,
+      h('div.acts', [
+        contentMod ? h('button.btn.danger', { style: { marginRight: 'auto' }, onclick: () => { removeMods([contentMod], 'Restore original text'); close(); toast('Original text restored', 'reset', 'ok'); renderPanel(); } }, 'Restore Original') : null,
+        h('button.btn', { onclick: () => close() }, 'Cancel'),
+        h('button.btn.primary', { onclick: save, html: icon('check', 14) + ' Save Text' })
+      ])
+    ]);
+    close = modal(box);
+    setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 20);
   }
+
+  function finishInline() { /* popup editor handles save/cancel directly */ }
 
   // ---- Undo / redo / preview -------------------------------------------------
   function doUndo() {
@@ -1419,7 +1416,7 @@
         ]));
       }
       out.push(h('div.btnrow', [
-        h('button.btn.sm.primary', { style: { flex: '1' }, onclick: () => startInline(el), html: icon('type', 14) + ' Edit directly on page' })
+        h('button.btn.sm.primary', { style: { flex: '1' }, onclick: () => startInline(el), html: icon('type', 14) + ' Open Text Editor Popup' })
       ]));
     }
     const a = el.closest('a');
