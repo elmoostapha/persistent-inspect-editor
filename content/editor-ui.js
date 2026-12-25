@@ -305,6 +305,10 @@ input, select, textarea { font: inherit; color: var(--fg); }
 .shortcuts { display:grid; grid-template-columns: 1fr auto; gap: 7px 16px; }
 .preview-pill { position: fixed; z-index: 11; top: 14px; left: 50%; transform: translateX(-50%); background: var(--warn); color: #241600; font-weight: 700; padding: 7px 14px; border-radius: 30px; box-shadow: var(--shadow); display:flex; gap: 8px; align-items:center; pointer-events: auto; }
 .preview-pill button { background: rgba(0,0,0,.15); padding: 3px 9px; border-radius: 20px; font-weight: 700; }
+.move-pill { position: fixed; z-index: 25; bottom: 22px; left: 50%; transform: translateX(-50%); background: var(--bg); color: var(--fg); border: 1px solid var(--accent);
+  font-size: 12px; font-weight: 500; padding: 8px 12px; border-radius: 14px; box-shadow: var(--shadow); display:none; gap: 10px; align-items:center; pointer-events: auto; white-space: nowrap; }
+.move-pill .mp-ic { color: var(--accent); display:grid; place-items:center; }
+.move-pill .mp-acts { display:flex; gap: 6px; margin-left: 4px; }
 
 /* Shopify-style Visual Customizer */
 .kind-pill { display:inline-flex; align-items:center; gap:5px; padding: 2px 8px; border-radius: 20px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 700; letter-spacing: .01em; }

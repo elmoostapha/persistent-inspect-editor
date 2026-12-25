@@ -46,10 +46,22 @@
         startElementDrag(e, true);
       });
       els.dragCoords = h('div.drag-coords');
+      els.movePill = h('div.move-pill', [
+        h('span.mp-ic', { html: icon('move', 15) }),
+        h('span', [
+          h('strong', 'Moving element'),
+          ' · Release or press ', h('span.kbd', 'Enter'), ' to finish · ',
+          h('span.kbd', 'Esc'), ' to undo'
+        ]),
+        h('div.mp-acts', [
+          h('button.btn.sm.primary', { onclick: () => { if (state.drag) state.drag.finish(true); else stopMoving(); } }, 'Done'),
+          h('button.btn.sm.danger', { onclick: () => { if (state.drag) state.drag.finish(false); else { stopMoving(); doUndo(); } } }, 'Undo')
+        ])
+      ]);
       els.toasts = h('div.toasts'); els.modal = h('div');
       els.probe = h('div', { style: { display: 'none' } });
       els.file = h('input', { type: 'file', accept: 'image/*', style: { display: 'none' } });
-      root.append(els.ovM, els.ovP, els.ovHover, els.ovSel, els.tagHover, els.tagSel, els.dragHandle, els.dragCoords, els.probe, els.file);
+      root.append(els.ovM, els.ovP, els.ovHover, els.ovSel, els.tagHover, els.tagSel, els.dragHandle, els.dragCoords, els.movePill, els.probe, els.file);
       buildToolbar();
       buildPanel();
       root.append(els.toasts, els.modal);
@@ -403,12 +415,20 @@
       return false;
     }
     if (e.altKey) return false;
+    if (state.drag) {
+      if (k === 'Enter') { state.drag.finish(true); return true; }
+      if (k === 'Escape') { state.drag.finish(false); return true; }
+      return false;
+    }
     if (A.preview) { if (k === 'v' || k === 'Escape') { setPreview(false); return true; } return false; }
     const sel = state.selected && state.selected.isConnected ? state.selected : null;
-    if (state.moving && sel && /^Arrow/.test(k)) {
-      const step = e.shiftKey ? 10 : 1;
-      nudge(sel, k === 'ArrowLeft' ? -step : k === 'ArrowRight' ? step : 0, k === 'ArrowUp' ? -step : k === 'ArrowDown' ? step : 0);
-      return true;
+    if (state.moving && sel) {
+      if (k === 'Enter') { stopMoving(); toast('Position saved', 'check', 'ok'); return true; }
+      if (/^Arrow/.test(k)) {
+        const step = e.shiftKey ? 10 : 1;
+        nudge(sel, k === 'ArrowLeft' ? -step : k === 'ArrowRight' ? step : 0, k === 'ArrowUp' ? -step : k === 'ArrowDown' ? step : 0);
+        return true;
+      }
     }
     switch (k) {
       case 'Escape':
@@ -608,13 +628,21 @@
   }
 
   // ---- Drag to move (CSS translate) ------------------------------------------
+  function updateMovePill() {
+    if (!els.movePill) return;
+    els.movePill.style.display = (state.moving || (state.drag && state.drag.started)) ? 'flex' : 'none';
+  }
+
   function toggleMoving() {
     if (!state.selected) return;
+    if (state.drag) state.drag.finish(true);
     state.moving = !state.moving; lastSelKey = '';
-    updateToolbar();
-    if (state.moving) toast('Move mode: drag the element, or use arrow keys (Shift = 10px). Esc to finish.', 'move');
+    updateToolbar(); updateMovePill();
   }
-  function stopMoving() { if (state.moving) { state.moving = false; lastSelKey = ''; updateToolbar(); } }
+  function stopMoving() {
+    if (state.drag) state.drag.finish(true);
+    if (state.moving) { state.moving = false; lastSelKey = ''; updateToolbar(); updateMovePill(); renderPanel(); }
+  }
 
   function parseTranslate(v) {
     if (!v || v === 'none') return [0, 0];
@@ -632,14 +660,18 @@
   }
 
   function startElementDrag(e, immediate) {
+    if (state.drag && state.drag.finish) state.drag.finish(true);
     const el = state.selected;
     if (!el || el === document.body) return;
     const ov = el.style.getPropertyValue('translate'), op = el.style.getPropertyPriority('translate');
     const od = el.style.getPropertyValue('display'), odp = el.style.getPropertyPriority('display');
     const wasInline = getComputedStyle(el).display === 'inline';
     const base = parseTranslate(curStyle(el, 'translate').value);
-    let started = !!immediate;
-    state.drag = { x: e.clientX, y: e.clientY, base, ov, op, od, odp, wasInline, cur: base };
+    let done = false;
+
+    const dragObj = { x: e.clientX, y: e.clientY, base, ov, op, od, odp, wasInline, cur: base, started: !!immediate, finish: null };
+    state.drag = dragObj;
+
     const showCoords = (ev, nx, ny) => {
       if (!els.dragCoords) return;
       els.dragCoords.style.display = 'block';
@@ -647,18 +679,27 @@
       els.dragCoords.style.left = Math.min(window.innerWidth - 150, ev.clientX + 14) + 'px';
       els.dragCoords.style.top = Math.max(8, ev.clientY - 34) + 'px';
     };
-    if (started && els.dragHandle) els.dragHandle.classList.add('dragging');
+
+    const blockNativeDrag = (ev) => { ev.preventDefault(); ev.stopImmediatePropagation(); };
+
     const move = (ev) => {
-      const dx = ev.clientX - state.drag.x, dy = ev.clientY - state.drag.y;
-      if (!started) {
+      if (done) return;
+      // If mouse button was already released (e.g. outside window), stop dragging immediately!
+      if (typeof ev.buttons === 'number' && ev.buttons === 0 && dragObj.started) {
+        finish(true, ev);
+        return;
+      }
+      const dx = ev.clientX - dragObj.x, dy = ev.clientY - dragObj.y;
+      if (!dragObj.started) {
         if (Math.hypot(dx, dy) < 4) return;
-        started = true;
+        dragObj.started = true;
         if (els.dragHandle) els.dragHandle.classList.add('dragging');
+        updateMovePill();
       }
       ev.preventDefault(); ev.stopImmediatePropagation();
       let nx = Math.round(base[0] + dx), ny = Math.round(base[1] + dy);
       if (ev.shiftKey) { nx = Math.round(nx / 10) * 10; ny = Math.round(ny / 10) * 10; }
-      state.drag.cur = [nx, ny];
+      dragObj.cur = [nx, ny];
       PE.editingLock = el;
       A.mutate(() => {
         if (wasInline) el.style.setProperty('display', 'inline-block', 'important');
@@ -666,29 +707,63 @@
       });
       showCoords(ev, nx, ny);
     };
-    const up = (ev) => {
-      window.removeEventListener('pointermove', move, true); window.removeEventListener('pointerup', up, true);
+
+    const onDragKey = (ev) => {
+      if (done || !dragObj.started) return;
+      if (ev.key === 'Enter') { ev.preventDefault(); ev.stopImmediatePropagation(); finish(true); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopImmediatePropagation(); finish(false); }
+    };
+
+    const onUp = (ev) => finish(true, ev);
+    const onCancel = () => finish(false);
+
+    function finish(save, ev) {
+      if (done) return;
+      done = true;
+      window.removeEventListener('pointermove', move, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('mouseup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      window.removeEventListener('blur', onUp, true);
+      window.removeEventListener('dragstart', blockNativeDrag, true);
+      window.removeEventListener('keydown', onDragKey, true);
       if (els.dragHandle) els.dragHandle.classList.remove('dragging');
       if (els.dragCoords) els.dragCoords.style.display = 'none';
-      const d = state.drag; state.drag = null; PE.editingLock = null;
-      if (!started) return;
-      ev.preventDefault(); ev.stopImmediatePropagation();
+      const wasStarted = dragObj.started;
+      state.drag = null;
+      PE.editingLock = null;
+      updateMovePill();
+      if (!wasStarted) return;
+      if (ev) { ev.preventDefault(); ev.stopImmediatePropagation(); }
       state.justDragged = true;
       setTimeout(() => { state.justDragged = false; }, 120);
-      // restore pre-drag inline styles, then commit cleanly so undo restores original
+      // Restore pre-drag inline styles cleanly, then commit if saving
       A.mutate(() => {
-        if (d.ov) el.style.setProperty('translate', d.ov, d.op); else el.style.removeProperty('translate');
-        if (d.wasInline) { if (d.od) el.style.setProperty('display', d.od, d.odp); else el.style.removeProperty('display'); }
+        if (dragObj.ov) el.style.setProperty('translate', dragObj.ov, dragObj.op); else el.style.removeProperty('translate');
+        if (dragObj.wasInline) { if (dragObj.od) el.style.setProperty('display', dragObj.od, dragObj.odp); else el.style.removeProperty('display'); }
       });
-      if (d.cur[0] !== d.base[0] || d.cur[1] !== d.base[1]) {
-        setTranslateXY(el, d.cur[0], d.cur[1], false);
-        toast('Moved to X: ' + d.cur[0] + 'px, Y: ' + d.cur[1] + 'px', 'move', 'ok');
+      if (save && (dragObj.cur[0] !== dragObj.base[0] || dragObj.cur[1] !== dragObj.base[1])) {
+        setTranslateXY(el, dragObj.cur[0], dragObj.cur[1], false);
+        toast('Position saved (X: ' + dragObj.cur[0] + 'px, Y: ' + dragObj.cur[1] + 'px) · Press Ctrl+Z to undo', 'move', 'ok', { label: 'Undo', fn: doUndo });
       } else {
         A.applyAll();
+        if (!save) toast('Move cancelled', 'undo');
       }
       renderPanel();
-    };
-    window.addEventListener('pointermove', move, true); window.addEventListener('pointerup', up, true);
+    }
+
+    dragObj.finish = finish;
+    if (dragObj.started) {
+      if (els.dragHandle) els.dragHandle.classList.add('dragging');
+      updateMovePill();
+    }
+    window.addEventListener('pointermove', move, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('mouseup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    window.addEventListener('blur', onUp, true);
+    window.addEventListener('dragstart', blockNativeDrag, true);
+    window.addEventListener('keydown', onDragKey, true);
   }
 
   function nudge(el, dx, dy) {
